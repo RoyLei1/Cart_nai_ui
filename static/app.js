@@ -1,0 +1,389 @@
+// Cart Navigation UI (draft). Talks to the Flask backend over plain JSON polling.
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const canvas = $("map");
+  const ctx = canvas.getContext("2d");
+  const ACTIVE = new Set(["NAVIGATING", "WAITING_OBSTACLE", "SETTLING"]);
+  const TONE = {
+    IDLE: "", PROPOSED: "tone-busy", NAVIGATING: "tone-busy", WAITING_OBSTACLE: "tone-warn",
+    SETTLING: "tone-busy", PARKED: "tone-ok", ACCEPTED_WITH_ERROR: "tone-warn", BLOCKED: "tone-err",
+    CANCELED: "", STOPPED: "tone-warn", FAILED: "tone-err",
+  };
+
+  let MAP = null, CFG = null, mapImg = null, S = null;
+  let view = { scale: 1, ox: 0, oy: 0, w: 0, h: 0 };
+  let bounds = null;              // world rect of the known part of the map
+  let drag = null;                // {sx, sy, cx, cy} while choosing a destination
+  let pending = false;            // waiting for a proposal from the backend
+  let taskKey = "", logSeq = -1;
+  const colors = {};
+
+  // ---------- helpers ----------
+  const deg = (r) => (r * 180 / Math.PI);
+  const fmtDeg = (r) => `${((deg(r) + 540) % 360 - 180).toFixed(0)}°`;
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  function readColors() {
+    const cs = getComputedStyle(document.documentElement);
+    for (const k of ["text", "muted", "border", "accent", "map-free", "map-occ", "map-unk", "grid", "box", "spot", "moved", "bad", "panel"]) {
+      colors[k] = cs.getPropertyValue("--" + k).trim();
+    }
+  }
+  function hexRgb(h) {
+    const m = h.replace("#", "");
+    return [0, 2, 4].map((i) => parseInt(m.slice(i, i + 2), 16));
+  }
+
+  async function post(path, body) {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    return j;
+  }
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg; t.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { t.hidden = true; }, 5000);
+  }
+
+  // ---------- map ----------
+  function buildMapImage() {
+    const { width: w, height: h } = MAP;
+    const off = document.createElement("canvas");
+    off.width = w; off.height = h;
+    const c = off.getContext("2d");
+    const img = c.createImageData(w, h);
+    const free = hexRgb(colors["map-free"]), occ = hexRgb(colors["map-occ"]), unk = hexRgb(colors["map-unk"]);
+    for (let j = 0; j < h; j++) {
+      for (let i = 0; i < w; i++) {
+        const v = MAP.cells[j * w + i];
+        const col = v === 255 ? unk : (v >= 50 ? occ : free);
+        const p = ((h - 1 - j) * w + i) * 4;
+        img.data[p] = col[0]; img.data[p + 1] = col[1]; img.data[p + 2] = col[2]; img.data[p + 3] = 255;
+      }
+    }
+    c.putImageData(img, 0, 0);
+    mapImg = off;
+  }
+
+  function knownBounds() {
+    const { width: w, height: h, resolution: r, origin } = MAP;
+    let i0 = w, i1 = -1, j0 = h, j1 = -1;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      if (MAP.cells[j * w + i] !== 255) { if (i < i0) i0 = i; if (i > i1) i1 = i; if (j < j0) j0 = j; if (j > j1) j1 = j; }
+    }
+    if (i1 < 0) return { x0: origin[0], y0: origin[1], x1: origin[0] + w * r, y1: origin[1] + h * r };
+    const m = 0.8;
+    return { x0: origin[0] + i0 * r - m, y0: origin[1] + j0 * r - m, x1: origin[0] + (i1 + 1) * r + m, y1: origin[1] + (j1 + 1) * r + m };
+  }
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    view.w = rect.width; view.h = rect.height;
+    if (!bounds) return;
+    const bw = bounds.x1 - bounds.x0, bh = bounds.y1 - bounds.y0;
+    const s = Math.min(rect.width / bw, rect.height / bh);
+    view.scale = s;
+    view.ox = (rect.width - bw * s) / 2;
+    view.oy = (rect.height - bh * s) / 2;
+  }
+  const w2s = (x, y) => [view.ox + (x - bounds.x0) * view.scale, view.oy + (bounds.y1 - y) * view.scale];
+  const s2w = (px, py) => [bounds.x0 + (px - view.ox) / view.scale, bounds.y1 - (py - view.oy) / view.scale];
+
+  // ---------- drawing ----------
+  function poly(pose, pts) {
+    const c = Math.cos(pose.yaw), s = Math.sin(pose.yaw);
+    ctx.beginPath();
+    pts.forEach(([px, py], k) => {
+      const [sx, sy] = w2s(pose.x + c * px - s * py, pose.y + s * px + c * py);
+      k ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy);
+    });
+    ctx.closePath();
+  }
+  function arrow(x0, y0, x1, y1, color, width = 2) {
+    const a = Math.atan2(y1 - y0, x1 - x0), L = 9;
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = width;
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x1, y1);
+    ctx.lineTo(x1 - L * Math.cos(a - 0.45), y1 - L * Math.sin(a - 0.45));
+    ctx.lineTo(x1 - L * Math.cos(a + 0.45), y1 - L * Math.sin(a + 0.45));
+    ctx.closePath(); ctx.fill();
+  }
+  function headingArrow(pose, color) {
+    const front = CFG.footprint[0][0];
+    const [x0, y0] = w2s(pose.x, pose.y);
+    const [x1, y1] = w2s(pose.x + Math.cos(pose.yaw) * (front + 0.35), pose.y + Math.sin(pose.yaw) * (front + 0.35));
+    arrow(x0, y0, x1, y1, color, 2);
+  }
+
+  function drawGrid() {
+    ctx.strokeStyle = colors.grid; ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = Math.ceil(bounds.x0); x <= bounds.x1; x++) { const [sx] = w2s(x, 0); ctx.moveTo(sx, 0); ctx.lineTo(sx, view.h); }
+    for (let y = Math.ceil(bounds.y0); y <= bounds.y1; y++) { const [, sy] = w2s(0, y); ctx.moveTo(0, sy); ctx.lineTo(view.w, sy); }
+    ctx.stroke();
+  }
+  function drawScale() {
+    const px = view.scale, x = view.w - 20 - px, y = view.h - 18;
+    ctx.strokeStyle = colors.text; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + px, y); ctx.lineTo(x + px, y - 4); ctx.stroke();
+    ctx.fillStyle = colors.text; ctx.font = "12px system-ui, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("1 m", x + px / 2, y - 7);
+  }
+
+  function draw() {
+    requestAnimationFrame(draw);
+    if (!MAP || !mapImg || !CFG) return;
+    ctx.clearRect(0, 0, view.w, view.h);
+    ctx.fillStyle = colors["map-unk"]; ctx.fillRect(0, 0, view.w, view.h);
+    ctx.imageSmoothingEnabled = false;
+    const [mx, my] = w2s(MAP.origin[0], MAP.origin[1] + MAP.height * MAP.resolution);
+    ctx.drawImage(mapImg, mx, my, MAP.width * MAP.resolution * view.scale, MAP.height * MAP.resolution * view.scale);
+    drawGrid();
+    if (!S) return;
+
+    // temporary obstacles
+    ctx.fillStyle = colors.box;
+    for (const [x0, y0, x1, y1] of S.boxes) {
+      const [a, b] = w2s(x0, y1), [c, d] = w2s(x1, y0);
+      ctx.fillRect(a, b, c - a, d - b);
+    }
+
+    // path
+    if (S.path && S.path.length > 1) {
+      ctx.strokeStyle = colors.accent; ctx.lineWidth = 3; ctx.globalAlpha = 0.85;
+      ctx.setLineDash(S.active ? [] : [8, 6]);
+      ctx.beginPath();
+      S.path.forEach(([x, y], k) => { const [sx, sy] = w2s(x, y); k ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+      ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+    }
+
+    // parking spot (suggested or active goal)
+    const p = S.proposal;
+    const spot = S.active ? S.goal : (p && p.pose);
+    if (spot) {
+      const tone = (p && p.reason === "moved") ? colors.moved : colors.spot;
+      const showTurn = !S.active || S.phase === "Aligning heading";
+      if (showTurn) {
+        const [cx, cy] = w2s(spot.x, spot.y);
+        ctx.strokeStyle = (p && !p.rotation_clear) ? colors.bad : colors.muted;
+        ctx.globalAlpha = 0.7; ctx.lineWidth = 1; ctx.setLineDash([3, 4]);
+        ctx.beginPath(); ctx.arc(cx, cy, CFG.rot_radius * view.scale, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([]); ctx.globalAlpha = 1;
+      }
+      poly(spot, CFG.footprint);
+      ctx.fillStyle = tone; ctx.globalAlpha = 0.14; ctx.fill(); ctx.globalAlpha = 1;
+      ctx.strokeStyle = tone; ctx.lineWidth = 2; ctx.setLineDash([7, 5]); ctx.stroke(); ctx.setLineDash([]);
+      headingArrow(spot, tone);
+    }
+
+    // operator's chosen point
+    const t = p && p.target;
+    if (t && !S.active) {
+      const [sx, sy] = w2s(t.x, t.y);
+      ctx.strokeStyle = colors.text; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(sx - 10, sy); ctx.lineTo(sx + 10, sy); ctx.moveTo(sx, sy - 10); ctx.lineTo(sx, sy + 10); ctx.stroke();
+      if (t.yaw !== null) {
+        const [ex, ey] = w2s(t.x + Math.cos(t.yaw) * 0.8, t.y + Math.sin(t.yaw) * 0.8);
+        arrow(sx, sy, ex, ey, colors.text, 2);
+      }
+    }
+
+    // cart
+    const r = S.robot;
+    poly(r, CFG.footprint);
+    ctx.fillStyle = colors.accent; ctx.globalAlpha = 0.25; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.strokeStyle = colors.accent; ctx.lineWidth = 2; ctx.stroke();
+    const f = CFG.footprint[0][0];
+    poly(r, [[f - 0.05, 0], [f - 0.32, 0.2], [f - 0.32, -0.2]]);
+    ctx.fillStyle = colors.accent; ctx.fill();
+    for (const [lx, ly] of CFG.lidars) {
+      const c = Math.cos(r.yaw), s = Math.sin(r.yaw);
+      const [sx, sy] = w2s(r.x + c * lx - s * ly, r.y + s * lx + c * ly);
+      ctx.fillStyle = colors.text;
+      ctx.beginPath(); ctx.arc(sx, sy, Math.max(2, 0.04 * view.scale), 0, Math.PI * 2); ctx.fill();
+    }
+    const [bx, by] = w2s(r.x, r.y);
+    ctx.fillStyle = colors.panel; ctx.strokeStyle = colors.accent; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(bx, by, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    // destination being chosen
+    if (drag) {
+      ctx.strokeStyle = colors.text; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(drag.sx, drag.sy, 6, 0, Math.PI * 2); ctx.stroke();
+      if (Math.hypot(drag.cx - drag.sx, drag.cy - drag.sy) > 14) arrow(drag.sx, drag.sy, drag.cx, drag.cy, colors.text, 2);
+    }
+    drawScale();
+  }
+
+  // ---------- choosing a destination ----------
+  function local(e) { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+  canvas.addEventListener("pointerdown", (e) => {
+    if (!S || S.active || pending || !bounds) return;
+    const [x, y] = local(e);
+    drag = { sx: x, sy: y, cx: x, cy: y };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", (e) => { if (drag) { [drag.cx, drag.cy] = local(e); } });
+  canvas.addEventListener("pointercancel", () => { drag = null; });
+  canvas.addEventListener("pointerup", async () => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    const [wx, wy] = s2w(d.sx, d.sy);
+    let yaw = null;
+    if (Math.hypot(d.cx - d.sx, d.cy - d.sy) > 14) yaw = Math.atan2(-(d.cy - d.sy), d.cx - d.sx);
+    pending = true; renderTask(true);
+    try { await post("/api/propose", { x: wx, y: wy, yaw }); }
+    catch (err) { toast(err.message); }
+    finally { pending = false; taskKey = ""; }
+  });
+
+  // ---------- panel ----------
+  function kvRows(rows) {
+    return `<dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+  }
+  const IDLE_HELP = `<p class="muted">Tap a spot on the map. Drag before releasing to choose which way the cart should face.</p>`;
+
+  function renderTask(force) {
+    const key = [S && S.state, S && S.proposal && S.proposal.id, S && S.result && S.result.pos_err_cm, pending].join("|");
+    if (!force && key === taskKey) return;
+    taskKey = key;
+    const el = $("taskCard");
+    if (pending) { el.innerHTML = `<h3><span class="spinner"></span>Checking the spot…</h3><p class="muted">Looking for a place where the whole cart fits.</p>`; return; }
+    if (!S) { el.innerHTML = `<h3>Connecting…</h3>`; return; }
+    const p = S.proposal;
+    let h = "";
+    switch (S.state) {
+      case "PROPOSED": {
+        const badge = { clear: ["ok", "Spot is clear"], moved: ["warn", "Spot adjusted"], unreachable: ["err", "No spot available"] }[p.reason];
+        h = `<span class="badge ${badge[0]}">${badge[1]}</span><h3>Confirm destination</h3><p>${esc(p.message)}</p>`;
+        if (p.pose) {
+          h += kvRows([
+            ["Parking spot", `${p.pose.x.toFixed(2)}, ${p.pose.y.toFixed(2)} m`],
+            ["Facing", fmtDeg(p.pose.yaw)],
+            ["Moved from your point", `${p.offset_m.toFixed(2)} m`],
+            ["Turn in place there", p.rotation_clear ? "Room to turn" : "Not enough room — heading is set on the way in"],
+          ]);
+          h += `<div class="row"><button class="btn primary" data-act="go">Go</button><button class="btn" data-act="cancel">Cancel</button></div>`;
+        } else {
+          h += `<div class="row"><button class="btn primary" data-act="cancel">Choose again</button></div>`;
+        }
+        break;
+      }
+      case "NAVIGATING":
+      case "SETTLING":
+        h = `<span class="badge busy">${esc(S.label)}</span><h3 id="phase">${esc(S.phase || "Driving")}</h3>
+             <div class="progress"><i id="prog"></i></div>
+             <p class="muted">Remaining: <b id="remain">—</b></p>
+             <div class="row"><button class="btn" data-act="cancel">Cancel trip</button></div>`;
+        break;
+      case "WAITING_OBSTACLE":
+        h = `<span class="badge warn">Waiting</span><h3>Parking spot is occupied</h3>
+             <p>Something is in the parking spot. The cart has stopped and will continue when it clears.</p>
+             <p class="muted">Giving up in <b id="waitLeft">—</b> s</p>
+             <div class="row"><button class="btn" data-act="cancel">Cancel trip</button></div>`;
+        break;
+      case "BLOCKED":
+        h = `<span class="badge err">Blocked</span><h3>Parking spot blocked</h3><p>${esc(S.message)}</p>
+             <div class="row"><button class="btn primary" data-act="again">Find another spot</button><button class="btn" data-act="cancel">Cancel</button></div>`;
+        break;
+      case "PARKED":
+      case "ACCEPTED_WITH_ERROR": {
+        const ok = S.state === "PARKED";
+        h = `<span class="badge ${ok ? "ok" : "warn"}">${ok ? "Parked" : "Parked with offset"}</span>
+             <h3>${ok ? "Arrived" : "Stopped near the spot"}</h3>
+             ${S.result ? kvRows([["Position error", `${S.result.pos_err_cm} cm`], ["Heading error", `${S.result.yaw_err_deg}°`]]) : ""}
+             ${ok ? "" : `<p class="muted">The cart stops instead of making many small corrections.</p>`}
+             ${IDLE_HELP}`;
+        break;
+      }
+      case "CANCELED":
+      case "STOPPED":
+      case "FAILED":
+        h = `<span class="badge ${S.state === "FAILED" ? "err" : "warn"}">${esc(S.label)}</span><h3>${esc(S.message)}</h3>${IDLE_HELP}`;
+        break;
+      default:
+        h = `<h3>Choose a destination</h3>${IDLE_HELP}`;
+    }
+    el.innerHTML = h;
+  }
+
+  $("taskCard").addEventListener("click", async (e) => {
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    if (!act) return;
+    try {
+      if (act === "go") await post("/api/confirm", { id: S.proposal.id });
+      if (act === "cancel") await post("/api/cancel");
+      if (act === "again" && S.proposal) {
+        const t = S.proposal.target;
+        pending = true; renderTask(true);
+        try { await post("/api/propose", { x: t.x, y: t.y, yaw: t.yaw }); } finally { pending = false; taskKey = ""; }
+      }
+    } catch (err) { toast(err.message); }
+  });
+  $("stopBtn").addEventListener("click", () => post("/api/stop").catch((err) => toast(err.message)));
+  document.querySelectorAll("[data-sim]").forEach((b) => b.addEventListener("click", () =>
+    post(`/api/sim/${b.dataset.sim}`).catch((err) => toast(err.message))));
+
+  function updateLive() {
+    const chip = $("stateChip");
+    chip.textContent = S.label;
+    chip.className = "chip " + (TONE[S.state] || "");
+    const r = S.robot;
+    $("kvPos").textContent = `${r.x.toFixed(2)}, ${r.y.toFixed(2)} m`;
+    $("kvYaw").textContent = fmtDeg(r.yaw);
+    $("kvSpeed").textContent = `${Math.abs(r.v).toFixed(2)} m/s · ${deg(Math.abs(r.w)).toFixed(0)}°/s`;
+    if ($("remain")) $("remain").textContent = S.remaining > 0 ? `${S.remaining.toFixed(1)} m` : (S.phase || "—");
+    if ($("phase")) $("phase").textContent = S.phase || "Driving";
+    if ($("prog")) $("prog").style.width = S.total > 0 ? `${Math.max(0, Math.min(100, 100 * (1 - S.remaining / S.total)))}%` : "0%";
+    if ($("waitLeft") && S.wait_left !== null) $("waitLeft").textContent = S.wait_left.toFixed(0);
+    canvas.classList.toggle("locked", S.active);
+    $("mapHint").textContent = S.active
+      ? "Map is locked while the cart is moving · Cancel or STOP to interrupt"
+      : "Tap the map to choose a destination · drag before releasing to set the heading";
+    if (S.log_seq !== logSeq) {
+      logSeq = S.log_seq;
+      $("log").innerHTML = S.log.map((l) => `<li><time>${l.t}</time><span class="${l.level}">${esc(l.text)}</span></li>`).join("");
+    }
+  }
+
+  function setConn(on) {
+    $("conn").classList.toggle("on", on);
+    $("connText").textContent = on ? "Connected" : "Connection lost";
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch("/api/state", { cache: "no-store" });
+      S = await r.json();
+      setConn(true);
+      renderTask(false);
+      updateLive();
+    } catch (e) {
+      setConn(false);
+    } finally {
+      setTimeout(poll, 150);
+    }
+  }
+
+  async function init() {
+    readColors();
+    renderTask(true);
+    [MAP, CFG] = await Promise.all([fetch("/api/map").then((r) => r.json()), fetch("/api/config").then((r) => r.json())]);
+    MAP.cells = Uint8Array.from(atob(MAP.data_b64), (c) => c.charCodeAt(0));
+    bounds = knownBounds();
+    buildMapImage();
+    new ResizeObserver(resize).observe(canvas);
+    resize();
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readColors(); buildMapImage(); });
+    poll();
+    requestAnimationFrame(draw);
+  }
+  init().catch((e) => { setConn(false); toast("Could not load the map: " + e.message); });
+})();

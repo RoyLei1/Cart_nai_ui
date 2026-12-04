@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cart Navigation</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Cart Navigation</div>
+    <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting…</span></div>
+    <div class="chip" id="stateChip">—</div>
+    <button class="stop" id="stopBtn" title="Software stop. Use the physical E-stop in an emergency.">STOP</button>
+  </header>
+
+  <main class="layout">
+    <section class="map-wrap">
+      <canvas id="map" aria-label="Map. Tap to choose a destination, drag to set the heading."></canvas>
+      <div class="map-hint" id="mapHint">Tap the map to choose a destination · drag before releasing to set the heading</div>
+      <div class="legend">
+        <span><i class="sw sw-cart"></i>Cart</span>
+        <span><i class="sw sw-spot"></i>Parking spot</span>
+        <span><i class="sw sw-moved"></i>Adjusted spot</span>
+        <span><i class="sw sw-turn"></i>Turn-in-place area</span>
+        <span><i class="sw sw-box"></i>Temporary obstacle</span>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <div class="card task" id="taskCard"></div>
+      <div class="toast" id="toast" hidden></div>
+
+      <div class="card">
+        <h2>Cart</h2>
+        <dl class="kv">
+          <dt>Position</dt><dd id="kvPos">—</dd>
+          <dt>Heading</dt><dd id="kvYaw">—</dd>
+          <dt>Speed</dt><dd id="kvSpeed">—</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>Activity</h2>
+        <ol class="log" id="log"></ol>
+      </div>
+
+      <details class="card sim">
+        <summary>Simulation tools (mock backend only)</summary>
+        <p class="muted">Test the decision logic without the real cart.</p>
+        <div class="row">
+          <button class="btn" data-sim="box">Put a box in the parking spot</button>
+          <button class="btn ghost" data-sim="clear">Remove boxes</button>
+        </div>
+      </details>
+    </aside>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
