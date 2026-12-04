@@ -13,6 +13,10 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 Options:
 - `--map path/to/map.yaml` sets the map (default: `maps/workshop_a2m12.yaml`, a slam_toolbox map of the workshop).
 - `--speck-cells 6` clears isolated obstacle specks of up to 6 cells (0 keeps them all; see below).
+- `--view-rotation DEG` fixes the map's on-screen angle by hand. By default the server finds the
+  longest straight wall (Hough transform, gaps up to 1 m allowed) and turns the view so that wall is
+  horizontal at the bottom, so the same map always opens at the same angle. Only the display rotates;
+  coordinates sent to and from the backend stay in the ROS `map` frame.
 - `--host 0.0.0.0` lets phones and laptops on the same Wi-Fi open the page (use this on the Jetson).
 
 ## What the operator sees

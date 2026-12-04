@@ -11,8 +11,8 @@
   };
 
   let MAP = null, CFG = null, mapImg = null, S = null;
-  let view = { scale: 1, ox: 0, oy: 0, w: 0, h: 0 };
-  let bounds = null;              // world rect of the known part of the map
+  let view = { scale: 1, ox: 0, oy: 0, w: 0, h: 0, c: 1, s: 0 };
+  let bounds = null;              // rect of the known part of the map, in rotated view coordinates (u, v)
   let drag = null;                // {sx, sy, cx, cy} while choosing a destination
   let pending = false;            // waiting for a proposal from the backend
   let taskKey = "", logSeq = -1;
@@ -67,15 +67,25 @@
     mapImg = off;
   }
 
+  // The map is shown rotated by MAP.view_rotation so its longest wall sits horizontally at the
+  // bottom. (u, v) are rotated "view" coordinates; world (x, y) stays the ROS map frame.
+  const toUV = (x, y) => [view.c * x - view.s * y, view.s * x + view.c * y];
+  const fromUV = (u, v) => [view.c * u + view.s * v, -view.s * u + view.c * v];
+
   function knownBounds() {
     const { width: w, height: h, resolution: r, origin } = MAP;
-    let i0 = w, i1 = -1, j0 = h, j1 = -1;
+    let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      if (MAP.cells[j * w + i] !== 255) { if (i < i0) i0 = i; if (i > i1) i1 = i; if (j < j0) j0 = j; if (j > j1) j1 = j; }
+      if (MAP.cells[j * w + i] === 255) continue;
+      const [u, v] = toUV(origin[0] + (i + 0.5) * r, origin[1] + (j + 0.5) * r);
+      if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v;
     }
-    if (i1 < 0) return { x0: origin[0], y0: origin[1], x1: origin[0] + w * r, y1: origin[1] + h * r };
+    if (u0 === Infinity) {
+      const [cu, cv] = toUV(origin[0] + w * r / 2, origin[1] + h * r / 2), half = Math.hypot(w, h) * r / 2;
+      return { x0: cu - half, y0: cv - half, x1: cu + half, y1: cv + half };
+    }
     const m = 0.8;
-    return { x0: origin[0] + i0 * r - m, y0: origin[1] + j0 * r - m, x1: origin[0] + (i1 + 1) * r + m, y1: origin[1] + (j1 + 1) * r + m };
+    return { x0: u0 - m, y0: v0 - m, x1: u1 + m, y1: v1 + m };
   }
 
   function resize() {
@@ -92,8 +102,11 @@
     view.ox = (rect.width - bw * s) / 2;
     view.oy = (rect.height - bh * s) / 2;
   }
-  const w2s = (x, y) => [view.ox + (x - bounds.x0) * view.scale, view.oy + (bounds.y1 - y) * view.scale];
-  const s2w = (px, py) => [bounds.x0 + (px - view.ox) / view.scale, bounds.y1 - (py - view.oy) / view.scale];
+  const w2s = (x, y) => {
+    const [u, v] = toUV(x, y);
+    return [view.ox + (u - bounds.x0) * view.scale, view.oy + (bounds.y1 - v) * view.scale];
+  };
+  const s2w = (px, py) => fromUV(bounds.x0 + (px - view.ox) / view.scale, bounds.y1 - (py - view.oy) / view.scale);
 
   // ---------- drawing ----------
   function poly(pose, pts) {
@@ -124,8 +137,8 @@
   function drawGrid() {
     ctx.strokeStyle = colors.grid; ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = Math.ceil(bounds.x0); x <= bounds.x1; x++) { const [sx] = w2s(x, 0); ctx.moveTo(sx, 0); ctx.lineTo(sx, view.h); }
-    for (let y = Math.ceil(bounds.y0); y <= bounds.y1; y++) { const [, sy] = w2s(0, y); ctx.moveTo(0, sy); ctx.lineTo(view.w, sy); }
+    for (let u = Math.ceil(bounds.x0); u <= bounds.x1; u++) { const sx = view.ox + (u - bounds.x0) * view.scale; ctx.moveTo(sx, 0); ctx.lineTo(sx, view.h); }
+    for (let v = Math.ceil(bounds.y0); v <= bounds.y1; v++) { const sy = view.oy + (bounds.y1 - v) * view.scale; ctx.moveTo(0, sy); ctx.lineTo(view.w, sy); }
     ctx.stroke();
   }
   function drawScale() {
@@ -142,8 +155,17 @@
     ctx.clearRect(0, 0, view.w, view.h);
     ctx.fillStyle = colors["map-unk"]; ctx.fillRect(0, 0, view.w, view.h);
     ctx.imageSmoothingEnabled = false;
-    const [mx, my] = w2s(MAP.origin[0], MAP.origin[1] + MAP.height * MAP.resolution);
-    ctx.drawImage(mapImg, mx, my, MAP.width * MAP.resolution * view.scale, MAP.height * MAP.resolution * view.scale);
+    {
+      // image pixel (i, row) -> its top-left corner in world -> screen, as one affine transform
+      const k = view.scale, c = view.c, s = view.s, res = MAP.resolution;
+      const mx = MAP.origin[0], myTop = MAP.origin[1] + MAP.height * res;
+      ctx.save();
+      ctx.transform(k * c * res, -k * s * res, k * s * res, k * c * res,
+        view.ox + k * (c * mx - s * myTop - bounds.x0),
+        view.oy + k * (bounds.y1 - s * mx - c * myTop));
+      ctx.drawImage(mapImg, 0, 0);
+      ctx.restore();
+    }
     drawGrid();
     if (!S) return;
 
@@ -237,7 +259,10 @@
     const d = drag; drag = null;
     const [wx, wy] = s2w(d.sx, d.sy);
     let yaw = null;
-    if (Math.hypot(d.cx - d.sx, d.cy - d.sy) > 14) yaw = Math.atan2(-(d.cy - d.sy), d.cx - d.sx);
+    if (Math.hypot(d.cx - d.sx, d.cy - d.sy) > 14) {
+      const [ex, ey] = s2w(d.cx, d.cy);
+      yaw = Math.atan2(ey - wy, ex - wx);
+    }
     pending = true; renderTask(true);
     try { await post("/api/propose", { x: wx, y: wy, yaw }); }
     catch (err) { toast(err.message); }
@@ -377,6 +402,8 @@
     renderTask(true);
     [MAP, CFG] = await Promise.all([fetch("/api/map").then((r) => r.json()), fetch("/api/config").then((r) => r.json())]);
     MAP.cells = Uint8Array.from(atob(MAP.data_b64), (c) => c.charCodeAt(0));
+    const rot = MAP.view_rotation || 0;
+    view.c = Math.cos(rot); view.s = Math.sin(rot);
     bounds = knownBounds();
     buildMapImage();
     new ResizeObserver(resize).observe(canvas);

@@ -130,6 +130,80 @@ def remove_specks(grid, max_cells):
     return Grid(data, grid.res, (grid.ox, grid.oy)), removed
 
 
+def longest_edge(grid, gap=1.0, band_cells=1.5):
+    """Find the longest straight wall in the map.
+
+    A Hough transform over occupied cells proposes candidate lines; for each, the longest run of
+    wall cells along the line (gaps up to `gap` m allowed) is measured and the longest run wins.
+    Returns (alpha, rho, length, (t0, t1)): the line is x*cos(alpha) + y*sin(alpha) = rho, and
+    the edge spans t0..t1 along the direction (-sin(alpha), cos(alpha)). None if there are no walls.
+    gap=1.0 m lets a wall continue across doorways and clutter (0.3 m split real walls into pieces).
+    """
+    j, i = np.nonzero(grid.data == OCC)
+    if len(i) < 10:
+        return None
+    x = grid.ox + (i + 0.5) * grid.res
+    y = grid.oy + (j + 0.5) * grid.res
+    alphas = np.deg2rad(np.arange(0.0, 180.0, 0.5))
+    rho_bin = 2 * grid.res
+    rmax = float(np.hypot(np.abs(x).max(), np.abs(y).max())) + rho_bin
+    nb = int(2 * rmax / rho_bin) + 1
+    acc = np.zeros((len(alphas), nb), np.int32)
+    for k, a in enumerate(alphas):
+        idx = ((x * math.cos(a) + y * math.sin(a) + rmax) / rho_bin).astype(int)
+        acc[k] = np.bincount(idx, minlength=nb)[:nb]
+
+    # Strongest Hough cells, skipping near-duplicates of lines already taken.
+    order = np.argsort(acc, axis=None)[::-1]
+    cands = []
+    for flat in order[:2000]:
+        k, b = divmod(int(flat), nb)
+        a, r = alphas[k], b * rho_bin - rmax + rho_bin / 2
+        if any(abs(a - a2) < math.radians(3) and abs(r - r2) < 0.3 for a2, r2 in cands):
+            continue
+        cands.append((a, r))
+        if len(cands) >= 30:
+            break
+
+    best = None
+    for a, r in cands:
+        d = x * math.cos(a) + y * math.sin(a) - r
+        on = np.abs(d) < band_cells * grid.res
+        if on.sum() < 5:
+            continue
+        t = np.sort(-x[on] * math.sin(a) + y[on] * math.cos(a))
+        breaks = np.nonzero(np.diff(t) > gap)[0]
+        starts = np.concatenate(([0], breaks + 1))
+        ends = np.concatenate((breaks, [len(t) - 1]))
+        lengths = t[ends] - t[starts]
+        m = int(np.argmax(lengths))
+        if best is None or lengths[m] > best[2]:
+            best = (float(a), float(r), float(lengths[m]), (float(t[starts[m]]), float(t[ends[m]])))
+    return best
+
+
+def view_rotation(grid):
+    """Rotation (rad) that turns the map so its longest wall is horizontal at the bottom.
+
+    The view is rotated by this angle: a world point p is drawn at R(rot) * p. The wall is laid
+    horizontal with the open floor (mean of free cells) above it, so the same map always opens
+    at the same angle.
+    """
+    edge = longest_edge(grid)
+    if edge is None:
+        return 0.0, None
+    a, r, length, _ = edge
+    rot = -(a + math.pi / 2)              # wall direction (-sin a, cos a) -> +x of the view
+    j, i = np.nonzero(grid.data == FREE)
+    if len(i):
+        fx = grid.ox + (i.mean() + 0.5) * grid.res
+        fy = grid.oy + (j.mean() + 0.5) * grid.res
+        if fx * math.cos(a) + fy * math.sin(a) - r > 0:
+            rot += math.pi                # free side would end up below the wall: flip
+    rot = (rot + math.pi) % (2 * math.pi) - math.pi
+    return rot, edge
+
+
 def downsample(grid, factor):
     """Coarser grid for planning: occupied if any cell is, free if any cell is free."""
     if factor <= 1:

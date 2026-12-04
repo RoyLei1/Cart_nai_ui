@@ -3,6 +3,7 @@
 On the Jetson use --host 0.0.0.0 so phones/laptops on the same Wi-Fi can open it.
 """
 import argparse
+import math
 import os
 
 from flask import Flask, jsonify, render_template, request
@@ -15,6 +16,7 @@ DEFAULT_MAP = os.path.join(HERE, "maps", "workshop_a2m12.yaml")
 
 app = Flask(__name__)
 backend = None
+view_rot = 0.0      # radians; the page draws the map rotated by this angle
 
 
 def _body():
@@ -28,7 +30,9 @@ def index():
 
 @app.get("/api/map")
 def api_map():
-    return jsonify(backend.get_map())
+    msg = backend.get_map()
+    msg["view_rotation"] = view_rot
+    return jsonify(msg)
 
 
 @app.get("/api/config")
@@ -96,16 +100,24 @@ def main():
     ap.add_argument("--map", default=DEFAULT_MAP, help="map .yaml from map_saver / slam_toolbox")
     ap.add_argument("--speck-cells", type=int, default=6,
                     help="clear isolated obstacle blobs up to this many map cells (0 = keep all)")
+    ap.add_argument("--view-rotation", type=float, default=None,
+                    help="rotate the map view by this many degrees (default: auto, longest wall at the bottom)")
     ap.add_argument("--plan-factor", type=int, default=3, help="planning grid = map resolution x this")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
     args = ap.parse_args()
 
-    global backend
+    global backend, view_rot
     grid = geo.load_map_yaml(args.map)
     if args.speck_cells > 0:
         grid, n = geo.remove_specks(grid, args.speck_cells)
         print(f"Cleared {n} isolated obstacle specks (<= {args.speck_cells} cells).")
+    if args.view_rotation is None:
+        view_rot, edge = geo.view_rotation(grid)
+        if edge:
+            print(f"Longest wall: {edge[2]:.1f} m. Rotating the view {math.degrees(view_rot):.1f} deg to put it at the bottom.")
+    else:
+        view_rot = math.radians(args.view_rotation)
     backend = MockBackend(grid, geo.downsample(grid, args.plan_factor))
     app.run(host=args.host, port=args.port, threaded=True, debug=False)
 
