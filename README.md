@@ -25,6 +25,23 @@ Options:
 
 ## What the operator sees
 1. **Choose a destination.** Tap the map. To also choose which way the cart faces, drag before releasing.
+
+   **Moving around the map:**
+
+   | Action | Mouse | Touch |
+   |---|---|---|
+   | Zoom | Scroll wheel or trackpad pinch | Pinch with two fingers |
+   | Pan | Drag with the right or middle button | Drag with two fingers |
+
+   While the cart is moving, a normal drag also pans.
+
+   The buttons at the top right are zoom in, zoom out, **show the whole map** and
+   **follow the cart**. Follow keeps the cart centred; panning by hand turns it off.
+
+   Keyboard: `+` `-` zoom, `0` whole map, `F` follow, arrow keys pan.
+
+   The grid and the scale bar adjust to the zoom level. When the whole of a big map is on screen,
+   a ring marks the cart so it is easy to find.
 2. **Confirm.** The backend checks the full cart footprint (1.52 × 0.76 m plus 5 cm padding)
    at that point and answers one of three ways:
    - *Spot is clear* (green): the cart fits at the chosen point.

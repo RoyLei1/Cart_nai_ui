@@ -91,13 +91,26 @@ body {
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
 }
 #map { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
-#map.locked { cursor: not-allowed; }
+#map.locked { cursor: grab; }
+#map.panning { cursor: grabbing; }
 .map-hint {
   position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
-  max-width: calc(100% - 24px); text-align: center;
+  max-width: calc(100% - 120px); text-align: center;
   background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
   padding: 5px 12px; font-size: 13px; color: var(--muted); pointer-events: none;
 }
+.zoom {
+  position: absolute; top: 10px; right: 10px; display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+}
+.zbtn {
+  width: 40px; height: 40px; border: 0; border-top: 1px solid var(--border); background: transparent;
+  color: var(--text); font: 600 20px/1 system-ui, sans-serif; cursor: pointer;
+  display: grid; place-items: center; padding: 0;
+}
+.zbtn:first-child { border-top: 0; }
+.zbtn:hover { background: var(--bg); }
+.zbtn[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
 .legend {
   position: absolute; left: 10px; bottom: 10px; display: flex; flex-wrap: wrap; gap: 4px 12px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;

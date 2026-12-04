@@ -17,7 +17,17 @@
   <main class="layout">
     <section class="map-wrap">
       <canvas id="map" aria-label="Map. Tap to choose a destination, drag to set the heading."></canvas>
-      <div class="map-hint" id="mapHint">Tap the map to choose a destination · drag before releasing to set the heading</div>
+      <div class="map-hint" id="mapHint">Tap to choose a destination · drag to set heading · scroll or pinch to zoom · right-drag or two fingers to pan</div>
+      <div class="zoom" role="group" aria-label="Map view">
+        <button class="zbtn" id="zIn" title="Zoom in (+)" aria-label="Zoom in">+</button>
+        <button class="zbtn" id="zOut" title="Zoom out (−)" aria-label="Zoom out">−</button>
+        <button class="zbtn" id="zFit" title="Show the whole map (0)" aria-label="Show the whole map">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+        </button>
+        <button class="zbtn" id="zFollow" title="Follow the cart (F)" aria-label="Follow the cart" aria-pressed="false">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="2.5" fill="currentColor"/><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 0v2.5M8 13.5V16M0 8h2.5M13.5 8H16" stroke="currentColor" stroke-width="1.4"/></svg>
+        </button>
+      </div>
       <div class="legend">
         <span><i class="sw sw-cart"></i>Cart</span>
         <span><i class="sw sw-spot"></i>Parking spot</span>

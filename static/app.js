@@ -13,8 +13,12 @@
   let MAP = null, CFG = null, mapImg = null, S = null;
   let view = { scale: 1, ox: 0, oy: 0, w: 0, h: 0, c: 1, s: 0 };
   let bounds = null;              // rect of the known part of the map, in rotated view coordinates (u, v)
-  let drag = null;                // {sx, sy, cx, cy} while choosing a destination
+  let drag = null;                // {id, sx, sy, cx, cy} while choosing a destination
   let pending = false;            // waiting for a proposal from the backend
+  // Camera: zoom is relative to "whole map fits"; (cu, cv) is the view coordinate at the canvas centre.
+  const cam = { zoom: 1, cu: 0, cv: 0, fit: 1, follow: false };
+  const MAX_PX_PER_M = 300;       // most zoomed in: 1 m = 300 px
+  const MIN_ZOOM = 0.8;           // a little smaller than "fit", so edges are easy to see
   let taskKey = "", logSeq = -1;
   const colors = {};
 
@@ -96,17 +100,50 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     view.w = rect.width; view.h = rect.height;
     if (!bounds) return;
-    const bw = bounds.x1 - bounds.x0, bh = bounds.y1 - bounds.y0;
-    const s = Math.min(rect.width / bw, rect.height / bh);
-    view.scale = s;
-    view.ox = (rect.width - bw * s) / 2;
-    view.oy = (rect.height - bh * s) / 2;
+    cam.fit = Math.min(rect.width / (bounds.x1 - bounds.x0), rect.height / (bounds.y1 - bounds.y0));
+    applyCam();
   }
+
+  // ---------- zoom and pan ----------
+  const maxZoom = () => Math.max(1, MAX_PX_PER_M / cam.fit);
+  function applyCam() {
+    if (cam.follow && S) [cam.cu, cam.cv] = toUV(S.robot.x, S.robot.y);
+    cam.zoom = Math.min(maxZoom(), Math.max(MIN_ZOOM, cam.zoom));
+    cam.cu = Math.min(bounds.x1, Math.max(bounds.x0, cam.cu));   // keep the map on screen
+    cam.cv = Math.min(bounds.y1, Math.max(bounds.y0, cam.cv));
+    view.scale = cam.fit * cam.zoom;
+    view.ox = view.w / 2 - (cam.cu - bounds.x0) * view.scale;
+    view.oy = view.h / 2 - (bounds.y1 - cam.cv) * view.scale;
+  }
+  const s2uv = (px, py) => [bounds.x0 + (px - view.ox) / view.scale, bounds.y1 - (py - view.oy) / view.scale];
+  function zoomAt(px, py, factor) {
+    if (cam.follow) { cam.zoom *= factor; applyCam(); return; }   // following: zoom about the cart
+    const [u, v] = s2uv(px, py);
+    cam.zoom *= factor; applyCam();
+    const [u2, v2] = s2uv(px, py);                                 // keep the point under the cursor fixed
+    cam.cu += u - u2; cam.cv += v - v2; applyCam();
+  }
+  function panBy(dx, dy) {
+    setFollow(false);
+    cam.cu -= dx / view.scale; cam.cv += dy / view.scale; applyCam();
+  }
+  function fitView() {
+    setFollow(false);
+    cam.zoom = 1; cam.cu = (bounds.x0 + bounds.x1) / 2; cam.cv = (bounds.y0 + bounds.y1) / 2; applyCam();
+  }
+  function setFollow(on) {
+    cam.follow = on;
+    $("zFollow").setAttribute("aria-pressed", String(on));
+    // following on a big map: zoom in so about 8 m fits across the shorter side of the view
+    if (on) cam.zoom = Math.max(cam.zoom, Math.min(view.w, view.h) / 8 / cam.fit);
+    if (bounds) applyCam();
+  }
+
   const w2s = (x, y) => {
     const [u, v] = toUV(x, y);
     return [view.ox + (u - bounds.x0) * view.scale, view.oy + (bounds.y1 - v) * view.scale];
   };
-  const s2w = (px, py) => fromUV(bounds.x0 + (px - view.ox) / view.scale, bounds.y1 - (py - view.oy) / view.scale);
+  const s2w = (px, py) => fromUV(...s2uv(px, py));
 
   // ---------- drawing ----------
   function poly(pose, pts) {
@@ -134,24 +171,30 @@
     arrow(x0, y0, x1, y1, color, 2);
   }
 
+  // grid spacing and scale-bar length adapt to the zoom (1 m lines when zoomed in, 10 m on big maps)
+  const NICE = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100];
   function drawGrid() {
+    const step = NICE.find((m) => m >= 1 && m * view.scale >= 16) || 100;
+    const [ua] = s2uv(0, 0), [ub] = s2uv(view.w, 0), [, va] = s2uv(0, view.h), [, vb] = s2uv(0, 0);
     ctx.strokeStyle = colors.grid; ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let u = Math.ceil(bounds.x0); u <= bounds.x1; u++) { const sx = view.ox + (u - bounds.x0) * view.scale; ctx.moveTo(sx, 0); ctx.lineTo(sx, view.h); }
-    for (let v = Math.ceil(bounds.y0); v <= bounds.y1; v++) { const sy = view.oy + (bounds.y1 - v) * view.scale; ctx.moveTo(0, sy); ctx.lineTo(view.w, sy); }
+    for (let u = Math.ceil(ua / step) * step; u <= ub; u += step) { const sx = view.ox + (u - bounds.x0) * view.scale; ctx.moveTo(sx, 0); ctx.lineTo(sx, view.h); }
+    for (let v = Math.ceil(va / step) * step; v <= vb; v += step) { const sy = view.oy + (bounds.y1 - v) * view.scale; ctx.moveTo(0, sy); ctx.lineTo(view.w, sy); }
     ctx.stroke();
   }
   function drawScale() {
-    const px = view.scale, x = view.w - 20 - px, y = view.h - 18;
+    const m = [...NICE].reverse().find((n) => n * view.scale <= 140) || NICE[0];
+    const px = m * view.scale, x = view.w - 20 - px, y = view.h - 18;
     ctx.strokeStyle = colors.text; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + px, y); ctx.lineTo(x + px, y - 4); ctx.stroke();
     ctx.fillStyle = colors.text; ctx.font = "12px system-ui, sans-serif"; ctx.textAlign = "center";
-    ctx.fillText("1 m", x + px / 2, y - 7);
+    ctx.fillText(m < 1 ? `${Math.round(m * 100)} cm` : `${m} m`, x + px / 2, y - 7);
   }
 
   function draw() {
     requestAnimationFrame(draw);
     if (!MAP || !mapImg || !CFG) return;
+    applyCam();
     ctx.clearRect(0, 0, view.w, view.h);
     ctx.fillStyle = colors["map-unk"]; ctx.fillRect(0, 0, view.w, view.h);
     ctx.imageSmoothingEnabled = false;
@@ -234,6 +277,9 @@
     const [bx, by] = w2s(r.x, r.y);
     ctx.fillStyle = colors.panel; ctx.strokeStyle = colors.accent; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(bx, by, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    if ((CFG.footprint[0][0] - CFG.footprint[2][0]) * view.scale < 18) {   // cart only a few pixels: ring it
+      ctx.beginPath(); ctx.arc(bx, by, 11, 0, Math.PI * 2); ctx.stroke();
+    }
 
     // destination being chosen
     if (drag) {
@@ -244,19 +290,75 @@
     drawScale();
   }
 
-  // ---------- choosing a destination ----------
+  // ---------- map input ----------
+  // One finger / left button: choose a destination (drag to set the heading).
+  // Two fingers: pinch to zoom and move to pan. Mouse: wheel zooms, right or middle button drag pans.
+  // While the map is locked (cart moving), a one-finger / left drag pans instead.
   function local(e) { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+  const pts = new Map();          // active pointers: id -> [x, y]
+  let pan = null;                 // {id, x, y} while panning with one pointer
+  let pinch = null;               // {d, mx, my} while two pointers are down
+  let ignoreUntilUp = false;      // after a pinch, wait until every finger lifts
+  const canChoose = () => S && !S.active && !pending;
+
+  function pinchState() {
+    const [[ax, ay], [bx, by]] = [...pts.values()];
+    return { d: Math.hypot(bx - ax, by - ay) || 1, mx: (ax + bx) / 2, my: (ay + by) / 2 };
+  }
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointerdown", (e) => {
-    if (!S || S.active || pending || !bounds) return;
+    if (!bounds) return;
     const [x, y] = local(e);
-    drag = { sx: x, sy: y, cx: x, cy: y };
-    canvas.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, [x, y]);
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ }
+    if (pts.size === 2) {               // second finger: cancel the tap, start pinch/pan
+      drag = null; pan = null; pinch = pinchState(); ignoreUntilUp = true;
+      return;
+    }
+    if (pts.size > 2 || ignoreUntilUp) return;
+    if (e.button === 1 || e.button === 2 || !canChoose()) {
+      pan = { id: e.pointerId, x, y }; canvas.classList.add("panning");
+    } else {
+      drag = { id: e.pointerId, sx: x, sy: y, cx: x, cy: y };
+    }
   });
-  canvas.addEventListener("pointermove", (e) => { if (drag) { [drag.cx, drag.cy] = local(e); } });
-  canvas.addEventListener("pointercancel", () => { drag = null; });
-  canvas.addEventListener("pointerup", async () => {
-    if (!drag) return;
+  canvas.addEventListener("pointermove", (e) => {
+    if (!pts.has(e.pointerId)) return;
+    const [x, y] = local(e);
+    pts.set(e.pointerId, [x, y]);
+    if (pinch && pts.size === 2) {
+      const now = pinchState();
+      zoomAt(now.mx, now.my, now.d / pinch.d);
+      panBy(now.mx - pinch.mx, now.my - pinch.my);
+      pinch = now;
+    } else if (pan && pan.id === e.pointerId) {
+      panBy(x - pan.x, y - pan.y); pan.x = x; pan.y = y;
+    } else if (drag && drag.id === e.pointerId) {
+      [drag.cx, drag.cy] = [x, y];
+    }
+  });
+  function endPointer(e) {
+    pts.delete(e.pointerId);
+    if (pts.size < 2) pinch = null;
+    if (pan && pan.id === e.pointerId) { pan = null; canvas.classList.remove("panning"); }
+    if (pts.size === 0) ignoreUntilUp = false;
+  }
+  canvas.addEventListener("pointercancel", (e) => { endPointer(e); drag = null; });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    if (!bounds) return;
+    const [x, y] = local(e);
+    // trackpad pinch arrives as ctrl+wheel with small deltas; a mouse wheel notch is about 100
+    const k = e.ctrlKey ? 0.01 : 0.0015;
+    const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+    zoomAt(x, y, Math.exp(-dy * k));
+  }, { passive: false });
+
+  canvas.addEventListener("pointerup", async (e) => {
+    endPointer(e);
+    if (!drag || drag.id !== e.pointerId) return;
     const d = drag; drag = null;
+    if (!canChoose()) return;
     const [wx, wy] = s2w(d.sx, d.sy);
     let yaw = null;
     if (Math.hypot(d.cx - d.sx, d.cy - d.sy) > 14) {
@@ -353,6 +455,25 @@
     } catch (err) { toast(err.message); }
   });
   $("stopBtn").addEventListener("click", () => post("/api/stop").catch((err) => toast(err.message)));
+  const zoomCentre = (f) => { if (bounds) zoomAt(view.w / 2, view.h / 2, f); };
+  $("zIn").addEventListener("click", () => zoomCentre(1.5));
+  $("zOut").addEventListener("click", () => zoomCentre(1 / 1.5));
+  $("zFit").addEventListener("click", () => { if (bounds) fitView(); });
+  $("zFollow").addEventListener("click", () => setFollow(!cam.follow));
+  document.addEventListener("keydown", (e) => {
+    if (!bounds || e.metaKey || e.ctrlKey || e.altKey || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+    const k = e.key, P = 60;
+    if (k === "+" || k === "=") zoomCentre(1.5);
+    else if (k === "-" || k === "_") zoomCentre(1 / 1.5);
+    else if (k === "0") fitView();
+    else if (k === "f" || k === "F") setFollow(!cam.follow);
+    else if (k === "ArrowLeft") panBy(P, 0);
+    else if (k === "ArrowRight") panBy(-P, 0);
+    else if (k === "ArrowUp") panBy(0, P);
+    else if (k === "ArrowDown") panBy(0, -P);
+    else return;
+    e.preventDefault();
+  });
   document.querySelectorAll("[data-sim]").forEach((b) => b.addEventListener("click", () =>
     post(`/api/sim/${b.dataset.sim}`).catch((err) => toast(err.message))));
 
@@ -370,8 +491,8 @@
     if ($("waitLeft") && S.wait_left !== null) $("waitLeft").textContent = S.wait_left.toFixed(0);
     canvas.classList.toggle("locked", S.active);
     $("mapHint").textContent = S.active
-      ? "Map is locked while the cart is moving · Cancel or STOP to interrupt"
-      : "Tap the map to choose a destination · drag before releasing to set the heading";
+      ? "Cart is moving: drag to look around · Cancel or STOP to interrupt"
+      : "Tap to choose a destination · drag to set heading · scroll or pinch to zoom · right-drag or two fingers to pan";
     if (S.log_seq !== logSeq) {
       logSeq = S.log_seq;
       $("log").innerHTML = S.log.map((l) => `<li><time>${l.t}</time><span class="${l.level}">${esc(l.text)}</span></li>`).join("");
@@ -405,6 +526,7 @@
     const rot = MAP.view_rotation || 0;
     view.c = Math.cos(rot); view.s = Math.sin(rot);
     bounds = knownBounds();
+    cam.cu = (bounds.x0 + bounds.x1) / 2; cam.cv = (bounds.y0 + bounds.y1) / 2;
     buildMapImage();
     new ResizeObserver(resize).observe(canvas);
     resize();
