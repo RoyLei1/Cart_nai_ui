@@ -19,6 +19,8 @@ import threading
 import time
 from collections import deque
 
+import numpy as np
+
 import geometry as geo
 
 ACTIVE = {"NAVIGATING", "WAITING_OBSTACLE", "SETTLING"}
@@ -49,15 +51,30 @@ class BusyError(Exception):
 
 
 def _find_start(world, x, y):
-    """Nearest pose to (x, y) where the cart fits comfortably."""
-    for r in [i * 0.1 for i in range(0, 40)]:
-        n = 1 if r == 0 else int(2 * math.pi * r / 0.1)
-        for k in range(n):
-            px, py = x + r * math.cos(2 * math.pi * k / n), y + r * math.sin(2 * math.pi * k / n)
-            for yaw in [i * math.pi / 8 for i in range(16)]:
-                if world.pose_cost(px, py, yaw) <= 10 and world.rotation_clear(px, py):
+    """Free pose for the simulated cart, as close to (x, y) as possible.
+
+    Tries the map origin first (where slam_toolbox started), then any free cell of the map in
+    order of distance, so any map works. Prefers spots with room to turn in place.
+    """
+    g = world.grid
+    free = np.argwhere(g.data == geo.FREE)          # (j, i)
+    if len(free) == 0:
+        return x, y, 0.0
+    cx = g.ox + (free[:, 1] + 0.5) * g.res
+    cy = g.oy + (free[:, 0] + 0.5) * g.res
+    order = np.argsort(np.hypot(cx - x, cy - y), kind="stable")
+    step = max(1, len(order) // 4000)               # check at most ~4000 cells
+    yaws = [k * math.pi / 8 for k in range(16)]
+    fallback = None
+    for k in order[::step]:
+        px, py = float(cx[k]), float(cy[k])
+        for yaw in yaws:
+            if world.pose_cost(px, py, yaw) <= 10:
+                if world.rotation_clear(px, py):
                     return px, py, geo.wrap(yaw)
-    return x, y, 0.0
+                fallback = fallback or (px, py, geo.wrap(yaw))
+                break
+    return fallback or (x, y, 0.0)
 
 
 class MockBackend:
@@ -78,7 +95,11 @@ class MockBackend:
         self.log = deque(maxlen=50)
         self.log_seq = 0
         self.ids = itertools.count(1)
-        self._log("info", f"Cart ready at ({sx:.2f}, {sy:.2f}).")
+        if self.world.pose_cost(sx, sy, syaw) >= 100:
+            self.message = "The cart does not fit anywhere on this map. Load a larger map."
+            self._log("error", self.message)
+        else:
+            self._log("info", f"Cart ready at ({sx:.2f}, {sy:.2f}).")
         threading.Thread(target=self._loop, daemon=True).start()
 
     # ---- public API (same shape as the future ROS backend) -------------------

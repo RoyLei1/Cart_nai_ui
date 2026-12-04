@@ -98,27 +98,30 @@ def api_sim_clear():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--map", default=DEFAULT_MAP, help="map .yaml from map_saver / slam_toolbox")
-    ap.add_argument("--speck-cells", type=int, default=6,
-                    help="clear isolated obstacle blobs up to this many map cells (0 = keep all)")
+    ap.add_argument("--speck-area", type=float, default=geo.SPECK_AREA,
+                    help="clear isolated obstacle blobs up to this area in m^2 (0 = keep all)")
     ap.add_argument("--view-rotation", type=float, default=None,
                     help="rotate the map view by this many degrees (default: auto, longest wall at the bottom)")
-    ap.add_argument("--plan-factor", type=int, default=3, help="planning grid = map resolution x this")
+    ap.add_argument("--plan-factor", type=int, default=None,
+                    help="planning grid = map resolution x this (default: about 0.1 m cells)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
     args = ap.parse_args()
 
     global backend, view_rot
     grid = geo.load_map_yaml(args.map)
-    if args.speck_cells > 0:
-        grid, n = geo.remove_specks(grid, args.speck_cells)
-        print(f"Cleared {n} isolated obstacle specks (<= {args.speck_cells} cells).")
+    cells = geo.speck_cells(grid.res, args.speck_area)
+    if cells > 0:
+        grid, n = geo.remove_specks(grid, cells)
+        print(f"Cleared {n} isolated obstacle specks (<= {args.speck_area} m^2 = {cells} cells).")
     if args.view_rotation is None:
         view_rot, edge = geo.view_rotation(grid)
         if edge:
             print(f"Longest wall: {edge[2]:.1f} m. Rotating the view {math.degrees(view_rot):.1f} deg to put it at the bottom.")
     else:
         view_rot = math.radians(args.view_rotation)
-    backend = MockBackend(grid, geo.downsample(grid, args.plan_factor))
+    factor = args.plan_factor or geo.plan_factor(grid.res)
+    backend = MockBackend(grid, geo.downsample(grid, factor))
     app.run(host=args.host, port=args.port, threaded=True, debug=False)
 
 

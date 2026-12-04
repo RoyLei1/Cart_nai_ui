@@ -130,76 +130,154 @@ def remove_specks(grid, max_cells):
     return Grid(data, grid.res, (grid.ox, grid.oy)), removed
 
 
-def longest_edge(grid, gap=1.0, band_cells=1.5):
+SPECK_AREA = 0.006      # m^2: isolated occupied blobs up to about 8 x 8 cm count as scan noise
+
+
+def speck_cells(res, area=SPECK_AREA):
+    """Blob size in cells for a physical area, so cleaning means the same at any map resolution."""
+    return int(area / (res * res))
+
+
+def plan_factor(res, target=0.1):
+    """Downsampling factor that gives a planning grid of about `target` m at any map resolution."""
+    return max(1, int(round(target / res)))
+
+
+def _longest_run(X, Y, a, r, band, gap):
+    """Inliers of line (a, r), split where they are more than `gap` apart; return the longest run."""
+    on = np.nonzero(np.abs(X * math.cos(a) + Y * math.sin(a) - r) < band)[0]
+    if len(on) < 5:
+        return None
+    t = -X[on] * math.sin(a) + Y[on] * math.cos(a)
+    order = np.argsort(t)
+    ts = t[order]
+    breaks = np.nonzero(np.diff(ts) > gap)[0]
+    starts = np.concatenate(([0], breaks + 1))
+    ends = np.concatenate((breaks, [len(ts) - 1]))
+    k = int(np.argmax(ts[ends] - ts[starts]))
+    return on[order[starts[k]:ends[k] + 1]], float(ts[starts[k]]), float(ts[ends[k]])
+
+
+def _fit_wall(X, Y, a, r, band, gap, res, iters=3):
+    """Start from a Hough line, keep its longest run and refit the line through those cells.
+
+    The refit (principal axis of the run) removes the small tilt a Hough line gets when it also
+    catches a few cells of the neighbouring wall at a corner.
+    """
+    for _ in range(iters):
+        run = _longest_run(X, Y, a, r, band, gap)
+        if run is None or len(run[0]) < 5:
+            return None
+        idx, t0, t1 = run
+        # Fit on the middle 80% only: the ends pick up cells of the neighbouring wall at corners.
+        t = -X[idx] * math.sin(a) + Y[idx] * math.cos(a)
+        mid = idx[(t >= t0 + 0.1 * (t1 - t0)) & (t <= t1 - 0.1 * (t1 - t0))]
+        if len(mid) >= 5:
+            idx = mid
+        px, py = X[idx], Y[idx]
+        mx, my = px.mean(), py.mean()
+        _, vecs = np.linalg.eigh(np.cov(np.vstack([px - mx, py - my])))
+        dx, dy = vecs[0, 1], vecs[1, 1]                 # wall direction = largest axis
+        a = math.atan2(-dx, dy) % math.pi               # normal angle, direction = (-sin a, cos a)
+        r = mx * math.cos(a) + my * math.sin(a)
+    run = _longest_run(X, Y, a, r, band, gap)
+    if run is None:
+        return None
+    idx, t0, t1 = run
+    span = t1 - t0
+    t = -X[idx] * math.sin(a) + Y[idx] * math.cos(a)
+    covered = len(np.unique(np.floor(t / res))) * res   # length actually lined with wall cells
+    return a, r, span, (t0, t1), (covered / span if span > 0 else 0.0)
+
+
+def longest_edge(grid, gap=1.0, band=None, min_coverage=0.5, max_points=60000):
     """Find the longest straight wall in the map.
 
-    A Hough transform over occupied cells proposes candidate lines; for each, the longest run of
-    wall cells along the line (gaps up to `gap` m allowed) is measured and the longest run wins.
-    Returns (alpha, rho, length, (t0, t1)): the line is x*cos(alpha) + y*sin(alpha) = rho, and
-    the edge spans t0..t1 along the direction (-sin(alpha), cos(alpha)). None if there are no walls.
-    gap=1.0 m lets a wall continue across doorways and clutter (0.3 m split real walls into pieces).
+    All distances are in metres, so the result does not depend on the map resolution.
+    A Hough transform over occupied cells proposes candidate lines. Each is refit to the wall
+    cells it covers, and the longest run wins. A run may cross gaps up to `gap` m plus two cells
+    (doorways, furniture against the wall), but at least `min_coverage` of it must be lined with wall cells,
+    so a row of separate objects does not count as a wall.
+
+    Returns (alpha, rho, length, (t0, t1), coverage): the line is x*cos(alpha) + y*sin(alpha) = rho,
+    and the edge spans t0..t1 along the direction (-sin(alpha), cos(alpha)). None if no wall is found.
     """
     j, i = np.nonzero(grid.data == OCC)
     if len(i) < 10:
         return None
-    x = grid.ox + (i + 0.5) * grid.res
-    y = grid.oy + (j + 0.5) * grid.res
+    res = grid.res
+    band = max(1.5 * res, 0.05) if band is None else band
+    gap = gap + 2 * res                                # cell rounding makes a 0.9 m door look ~1 m wide
+    x = grid.ox + (i + 0.5) * res
+    y = grid.oy + (j + 0.5) * res
+    cx, cy = float(x.mean()), float(y.mean())          # work around the wall centroid: small rho
+    X, Y = x - cx, y - cy
+
+    hx, hy = X, Y
+    if len(X) > max_points:                           # big maps: vote with a fixed subsample
+        pick = np.random.default_rng(0).choice(len(X), max_points, replace=False)
+        hx, hy = X[pick], Y[pick]
     alphas = np.deg2rad(np.arange(0.0, 180.0, 0.5))
-    rho_bin = 2 * grid.res
-    rmax = float(np.hypot(np.abs(x).max(), np.abs(y).max())) + rho_bin
+    rho_bin = max(2 * res, 0.04)
+    rmax = float(np.hypot(np.abs(hx).max(), np.abs(hy).max())) + rho_bin
     nb = int(2 * rmax / rho_bin) + 1
     acc = np.zeros((len(alphas), nb), np.int32)
     for k, a in enumerate(alphas):
-        idx = ((x * math.cos(a) + y * math.sin(a) + rmax) / rho_bin).astype(int)
+        idx = ((hx * math.cos(a) + hy * math.sin(a) + rmax) / rho_bin).astype(int)
         acc[k] = np.bincount(idx, minlength=nb)[:nb]
 
-    # Strongest Hough cells, skipping near-duplicates of lines already taken.
-    order = np.argsort(acc, axis=None)[::-1]
     cands = []
-    for flat in order[:2000]:
+    for flat in np.argsort(acc, axis=None, kind="stable")[::-1][:5000]:
         k, b = divmod(int(flat), nb)
         a, r = alphas[k], b * rho_bin - rmax + rho_bin / 2
         if any(abs(a - a2) < math.radians(3) and abs(r - r2) < 0.3 for a2, r2 in cands):
             continue
         cands.append((a, r))
-        if len(cands) >= 30:
+        if len(cands) >= 60:
             break
 
-    best = None
-    for a, r in cands:
-        d = x * math.cos(a) + y * math.sin(a) - r
-        on = np.abs(d) < band_cells * grid.res
-        if on.sum() < 5:
-            continue
-        t = np.sort(-x[on] * math.sin(a) + y[on] * math.cos(a))
-        breaks = np.nonzero(np.diff(t) > gap)[0]
-        starts = np.concatenate(([0], breaks + 1))
-        ends = np.concatenate((breaks, [len(t) - 1]))
-        lengths = t[ends] - t[starts]
-        m = int(np.argmax(lengths))
-        if best is None or lengths[m] > best[2]:
-            best = (float(a), float(r), float(lengths[m]), (float(t[starts[m]]), float(t[ends[m]])))
-    return best
+    fits = [f for f in (_fit_wall(X, Y, a, r, band, gap, res) for a, r in cands)
+            if f is not None and f[4] >= min_coverage]
+    if not fits:
+        return None
+    # Longest span wins, but spans within 5% count as a tie, and then the line that is really
+    # lined with wall cells wins (a slanted line through a door and a few specks can be a bit
+    # longer than the true wall while being only half covered).
+    longest = max(f[2] for f in fits)
+    best = max((f for f in fits if f[2] >= 0.95 * longest), key=lambda f: (f[2] * f[4], f[2]))
+    a, r, span, (t0, t1), cov = best
+    shift_t = -cx * math.sin(a) + cy * math.cos(a)     # back to map coordinates
+    return (float(a), float(r + cx * math.cos(a) + cy * math.sin(a)), float(span),
+            (float(t0 + shift_t), float(t1 + shift_t)), float(cov))
 
 
-def view_rotation(grid):
+def view_rotation(grid, strip=1.5, snap_deg=1.0):
     """Rotation (rad) that turns the map so its longest wall is horizontal at the bottom.
 
-    The view is rotated by this angle: a world point p is drawn at R(rot) * p. The wall is laid
-    horizontal with the open floor (mean of free cells) above it, so the same map always opens
-    at the same angle.
+    The view is rotated by this angle: a world point p is drawn at R(rot) * p. The room side of
+    the wall is the side with more free cells within `strip` m of it, so laser streaks leaking
+    out of the map do not decide it. Angles within `snap_deg` of a multiple of 90 deg snap to it,
+    which keeps an already axis-aligned map exactly as it was. Same map in, same angle out.
     """
     edge = longest_edge(grid)
     if edge is None:
         return 0.0, None
-    a, r, length, _ = edge
+    a, r, _, (t0, t1), _ = edge
     rot = -(a + math.pi / 2)              # wall direction (-sin a, cos a) -> +x of the view
     j, i = np.nonzero(grid.data == FREE)
     if len(i):
-        fx = grid.ox + (i.mean() + 0.5) * grid.res
-        fy = grid.oy + (j.mean() + 0.5) * grid.res
-        if fx * math.cos(a) + fy * math.sin(a) - r > 0:
-            rot += math.pi                # free side would end up below the wall: flip
+        fx = grid.ox + (i + 0.5) * grid.res
+        fy = grid.oy + (j + 0.5) * grid.res
+        d = fx * math.cos(a) + fy * math.sin(a) - r
+        t = -fx * math.sin(a) + fy * math.cos(a)
+        along = (t >= t0) & (t <= t1)
+        pos = int(((d > 0) & (d < strip) & along).sum())
+        neg = int(((d < 0) & (d > -strip) & along).sum())
+        if pos > neg:
+            rot += math.pi                # the +normal side ends up below the wall: flip
+    deg = math.degrees(rot)
+    if abs(deg - 90 * round(deg / 90)) < snap_deg:
+        rot = math.radians(90 * round(deg / 90))
     rot = (rot + math.pi) % (2 * math.pi) - math.pi
     return rot, edge
 

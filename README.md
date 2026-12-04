@@ -12,11 +12,15 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 ```
 Options:
 - `--map path/to/map.yaml` sets the map (default: `maps/workshop_a2m12.yaml`, a slam_toolbox map of the workshop).
-- `--speck-cells 6` clears isolated obstacle specks of up to 6 cells (0 keeps them all; see below).
+- `--speck-area 0.006` clears isolated obstacle specks up to this area in m² (about 8 × 8 cm; 0 keeps them all; see below).
+  The area is converted to cells for each map's resolution.
+- `--plan-factor N` sets the planning grid to N × the map resolution. By default it is chosen so the cells are about 0.1 m.
 - `--view-rotation DEG` fixes the map's on-screen angle by hand. By default the server finds the
-  longest straight wall (Hough transform, gaps up to 1 m allowed) and turns the view so that wall is
-  horizontal at the bottom, so the same map always opens at the same angle. Only the display rotates;
-  coordinates sent to and from the backend stay in the ROS `map` frame.
+  longest straight wall and turns the view so that wall is horizontal at the bottom, with the room
+  above it. The same map always opens at the same angle. Only the display rotates: coordinates sent
+  to and from the backend stay in the ROS `map` frame. All settings are in metres, so this works at
+  any map resolution. A wall may run through doorways and gaps up to 1 m, but at least half of its
+  length must be real wall cells.
 - `--host 0.0.0.0` lets phones and laptops on the same Wi-Fi open the page (use this on the Jetson).
 
 ## What the operator sees
@@ -63,5 +67,15 @@ on the robot (`StoppedGoalChecker` with `stateful: true`, the velocity smoother'
 ## Note about the map
 The `workshop_a2m12` map has 835 separate obstacle blobs, and 473 of them are only 1–2 pixels.
 Inflated by the cart's size, these specks block most of the floor. Nav2's static layer has the
-same problem, so clean the map before navigating (for example with `--speck-cells`, or by
+same problem, so clean the map before navigating (for example with `--speck-area`, or by
 editing the `.pgm`).
+
+## Tests
+```bash
+python -m unittest discover tests -v
+```
+`tests/test_orientation.py` builds synthetic maps with a known longest wall, so the orientation is
+not tuned to one map. The maps are rectangles, triangles, L-shapes, corridors, small rooms and
+pentagons at many angles and offsets, at resolutions from 0.025 to 0.1 m. Some add doorways,
+furniture, scan specks and laser streaks. Every test checks that the longest side ends up
+horizontal (within 2°) at the bottom, with the room above it.
