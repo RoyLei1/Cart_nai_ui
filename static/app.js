@@ -508,6 +508,11 @@
     try {
       const r = await fetch("/api/state", { cache: "no-store" });
       S = await r.json();
+      if (MAP && S.map_id && MAP.map_id && S.map_id !== MAP.map_id) {
+        // the server restarted, maybe with another map: positions would not match the drawn map
+        location.reload();
+        return;
+      }
       setConn(true);
       renderTask(false);
       updateLive();

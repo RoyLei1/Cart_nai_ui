@@ -5,6 +5,7 @@ On the Jetson use --host 0.0.0.0 so phones/laptops on the same Wi-Fi can open it
 import argparse
 import math
 import os
+import uuid
 
 from flask import Flask, jsonify, render_template, request
 
@@ -17,6 +18,7 @@ DEFAULT_MAP = os.path.join(HERE, "maps", "workshop_a2m12.yaml")
 app = Flask(__name__)
 backend = None
 view_rot = 0.0      # radians; the page draws the map rotated by this angle
+MAP_ID = uuid.uuid4().hex[:12]   # new on every server start; an open page reloads when it changes
 
 
 def _body():
@@ -32,6 +34,7 @@ def index():
 def api_map():
     msg = backend.get_map()
     msg["view_rotation"] = view_rot
+    msg["map_id"] = MAP_ID
     return jsonify(msg)
 
 
@@ -42,7 +45,9 @@ def api_config():
 
 @app.get("/api/state")
 def api_state():
-    return jsonify(backend.get_state())
+    st = backend.get_state()
+    st["map_id"] = MAP_ID
+    return jsonify(st)
 
 
 @app.post("/api/propose")
