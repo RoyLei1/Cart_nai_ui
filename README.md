@@ -2,8 +2,8 @@
 
 A Flask web UI where an operator picks a destination on the map. The parking-decision
 logic then turns that point into a spot where the whole cart fits.
-For now the backend is a **simulated cart** (`mock_backend.py`), so the UI can be built and
-tested on a laptop without the robot.
+The default backend is a **simulated cart** (`mock_backend.py`), so the UI can be built and
+tested on a laptop without the robot. The ROS backend offers a read-only view of the real cart.
 
 ## Run
 ```bash
@@ -40,10 +40,14 @@ test step 4.
 | `app.py` | Flask routes: `/api/map`, `/api/config`, `/api/state`, `/api/propose`, `/api/confirm`, `/api/cancel`, `/api/stop` |
 | `geometry.py` | Map loading, footprint collision check, planner, **parking-spot selection** (`propose_parking`) |
 | `mock_backend.py` | Simulated cart: state machine, driving, settling, blocked-spot handling |
+| `live_backend.py`, `run_live.sh` | Read-only ROS map, pose, odometry, and battery monitor |
+| `ble_battery_read.py`, `battery_telemetry.py` | Beken status-only BLE reader and battery sample receiver |
 | `templates/index.html`, `static/` | The page (canvas map + side panel), polling `/api/state` about every 150 ms |
 
 ## Moving to the real cart
-Write a `RosBackend` with the same methods as `MockBackend`:
+The read-only ROS monitor is available through `bash run_live.sh`. See
+[LIVE_READONLY.md](LIVE_READONLY.md) for deployment, topic checks and battery integration.
+The following is the design for a future, separately commissioned control mode:
 
 | Method | ROS side |
 |---|---|

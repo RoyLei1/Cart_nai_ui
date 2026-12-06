@@ -3,7 +3,7 @@
   const $ = (id) => document.getElementById(id);
   const canvas = $("map");
   const ctx = canvas.getContext("2d");
-  const ACTIVE = new Set(["NAVIGATING", "WAITING_OBSTACLE", "SETTLING"]);
+  const live = document.body.dataset.mode === "live";
   const TONE = {
     IDLE: "", PROPOSED: "tone-busy", NAVIGATING: "tone-busy", WAITING_OBSTACLE: "tone-warn",
     SETTLING: "tone-busy", PARKED: "tone-ok", ACCEPTED_WITH_ERROR: "tone-warn", BLOCKED: "tone-err",
@@ -16,6 +16,7 @@
   let drag = null;                // {sx, sy, cx, cy} while choosing a destination
   let pending = false;            // waiting for a proposal from the backend
   let taskKey = "", logSeq = -1;
+  let drawPending = false;
   const colors = {};
 
   // ---------- helpers ----------
@@ -35,6 +36,7 @@
   }
 
   async function post(path, body) {
+    if (live) throw new Error("Live telemetry is read-only.");
     const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.statusText);
@@ -68,14 +70,36 @@
   }
 
   function knownBounds() {
-    const { width: w, height: h, resolution: r, origin } = MAP;
+    const { width: w, height: h, resolution: r } = MAP;
     let i0 = w, i1 = -1, j0 = h, j1 = -1;
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
       if (MAP.cells[j * w + i] !== 255) { if (i < i0) i0 = i; if (i > i1) i1 = i; if (j < j0) j0 = j; if (j > j1) j1 = j; }
     }
-    if (i1 < 0) return { x0: origin[0], y0: origin[1], x1: origin[0] + w * r, y1: origin[1] + h * r };
-    const m = 0.8;
-    return { x0: origin[0] + i0 * r - m, y0: origin[1] + j0 * r - m, x1: origin[0] + (i1 + 1) * r + m, y1: origin[1] + (j1 + 1) * r + m };
+    const margin = i1 < 0 ? 0 : 0.8;
+    if (i1 < 0) [i0, i1, j0, j1] = [0, w - 1, 0, h - 1];
+    const corners = [[i0, j0], [i1 + 1, j0], [i0, j1 + 1], [i1 + 1, j1 + 1]]
+      .map(([i, j]) => mapToWorld(i * r, j * r));
+    const xs = corners.map(([x]) => x), ys = corners.map(([, y]) => y);
+    return { x0: Math.min(...xs) - margin, y0: Math.min(...ys) - margin,
+             x1: Math.max(...xs) + margin, y1: Math.max(...ys) + margin };
+  }
+
+  function mapToWorld(x, y) {
+    const [ox, oy, yaw = 0] = MAP.origin;
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    return [ox + c * x - s * y, oy + s * x + c * y];
+  }
+
+  function loadMap(grid) {
+    MAP = grid;
+    if (MAP) {
+      MAP.cells = Uint8Array.from(atob(MAP.data_b64), (c) => c.charCodeAt(0));
+      bounds = knownBounds();
+      buildMapImage();
+    } else {
+      mapImg = bounds = null;
+    }
+    resize();
   }
 
   function resize() {
@@ -85,6 +109,7 @@
     canvas.height = Math.round(rect.height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     view.w = rect.width; view.h = rect.height;
+    if (live) scheduleDraw();
     if (!bounds) return;
     const bw = bounds.x1 - bounds.x0, bh = bounds.y1 - bounds.y0;
     const s = Math.min(rect.width / bw, rect.height / bh);
@@ -136,16 +161,37 @@
     ctx.fillText("1 m", x + px / 2, y - 7);
   }
 
-  function draw() {
+  function scheduleDraw() {
+    if (drawPending) return;
+    drawPending = true;
     requestAnimationFrame(draw);
-    if (!MAP || !mapImg || !CFG) return;
+  }
+
+  function drawPath(path, color, dash = []) {
+    if (!path || path.length < 2) return;
+    ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.globalAlpha = 0.85;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    path.forEach(([x, y], k) => { const [sx, sy] = w2s(x, y); k ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+    ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  }
+
+  function draw() {
+    drawPending = false;
+    if (!live) requestAnimationFrame(draw);
     ctx.clearRect(0, 0, view.w, view.h);
     ctx.fillStyle = colors["map-unk"]; ctx.fillRect(0, 0, view.w, view.h);
+    if (!MAP || !mapImg || !CFG) return;
     ctx.imageSmoothingEnabled = false;
-    const [mx, my] = w2s(MAP.origin[0], MAP.origin[1] + MAP.height * MAP.resolution);
-    ctx.drawImage(mapImg, mx, my, MAP.width * MAP.resolution * view.scale, MAP.height * MAP.resolution * view.scale);
+    const [mx, my] = w2s(...mapToWorld(0, MAP.height * MAP.resolution));
+    ctx.save();
+    ctx.translate(mx, my);
+    ctx.rotate(-(MAP.origin[2] || 0));
+    ctx.drawImage(mapImg, 0, 0, MAP.width * MAP.resolution * view.scale, MAP.height * MAP.resolution * view.scale);
+    ctx.restore();
     drawGrid();
-    if (!S) return;
+    drawScale();
+    if (!S || (live && MAP.revision !== S.map_revision)) return;
 
     // temporary obstacles
     ctx.fillStyle = colors.box;
@@ -155,13 +201,8 @@
     }
 
     // path
-    if (S.path && S.path.length > 1) {
-      ctx.strokeStyle = colors.accent; ctx.lineWidth = 3; ctx.globalAlpha = 0.85;
-      ctx.setLineDash(S.active ? [] : [8, 6]);
-      ctx.beginPath();
-      S.path.forEach(([x, y], k) => { const [sx, sy] = w2s(x, y); k ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
-      ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
-    }
+    if (live) drawPath(S.trail, colors.accent);
+    drawPath(S.path, live ? colors.spot : colors.accent, S.active ? [] : [8, 6]);
 
     // parking spot (suggested or active goal)
     const p = S.proposal;
@@ -197,6 +238,7 @@
 
     // cart
     const r = S.robot;
+    if (!r) return;
     poly(r, CFG.footprint);
     ctx.fillStyle = colors.accent; ctx.globalAlpha = 0.25; ctx.fill(); ctx.globalAlpha = 1;
     ctx.strokeStyle = colors.accent; ctx.lineWidth = 2; ctx.stroke();
@@ -219,13 +261,12 @@
       ctx.beginPath(); ctx.arc(drag.sx, drag.sy, 6, 0, Math.PI * 2); ctx.stroke();
       if (Math.hypot(drag.cx - drag.sx, drag.cy - drag.sy) > 14) arrow(drag.sx, drag.sy, drag.cx, drag.cy, colors.text, 2);
     }
-    drawScale();
   }
 
   // ---------- choosing a destination ----------
   function local(e) { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
   canvas.addEventListener("pointerdown", (e) => {
-    if (!S || S.active || pending || !bounds) return;
+    if (live || !S || S.active || pending || !bounds) return;
     const [x, y] = local(e);
     drag = { sx: x, sy: y, cx: x, cy: y };
     canvas.setPointerCapture(e.pointerId);
@@ -314,7 +355,7 @@
     el.innerHTML = h;
   }
 
-  $("taskCard").addEventListener("click", async (e) => {
+  $("taskCard")?.addEventListener("click", async (e) => {
     const act = e.target.closest("[data-act]")?.dataset.act;
     if (!act) return;
     try {
@@ -327,7 +368,7 @@
       }
     } catch (err) { toast(err.message); }
   });
-  $("stopBtn").addEventListener("click", () => post("/api/stop").catch((err) => toast(err.message)));
+  $("stopBtn")?.addEventListener("click", () => post("/api/stop").catch((err) => toast(err.message)));
   document.querySelectorAll("[data-sim]").forEach((b) => b.addEventListener("click", () =>
     post(`/api/sim/${b.dataset.sim}`).catch((err) => toast(err.message))));
 
@@ -358,32 +399,85 @@
     $("connText").textContent = on ? "Connected" : "Connection lost";
   }
 
+  function updateMonitor() {
+    const pose = S?.robot, velocity = S?.velocity, battery = S?.battery;
+    const format = (value, digits, unit) => Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : "—";
+    $("mapHint").textContent = S ? `${S.map_status} · ${S.pose_status}` : "Telemetry connection lost";
+    $("poseSource").textContent = S ? `${S.pose_status} · ${S.odom_status}` : "Telemetry connection lost";
+    $("kvPos").textContent = pose ? `${pose.x.toFixed(2)}, ${pose.y.toFixed(2)} m` : "—";
+    $("kvYaw").textContent = pose ? fmtDeg(pose.yaw) : "—";
+    $("kvSpeed").textContent = velocity
+      ? `${format(velocity.speed, 2, "m/s")} · ${format(deg(velocity.w), 0, "°/s")}` : "—";
+    $("navStatus").textContent = S?.nav_status?.label || "—";
+    if (battery) {
+      const state = battery.manual ? "Manual snapshot" : battery.stale ? "Stale sample" : "Live";
+      const sampleAge = battery.age_s === null ? "time unavailable" : `${Math.round(battery.age_s)} s ago`;
+      $("batterySource").textContent = `${state} · ${battery.source} · ${sampleAge}`;
+    } else {
+      $("batterySource").textContent = S ? "Waiting for battery telemetry" : "Telemetry connection lost";
+    }
+    $("batterySoc").textContent = format(battery?.soc_pct, 0, "%");
+    $("batteryVoltage").textContent = format(battery?.voltage_v, 2, "V");
+    $("batteryCurrent").textContent = format(battery?.current_a, 1, "A");
+    $("batteryPower").textContent = format(battery?.power_w, 1, "W");
+    $("batteryTemperature").textContent = format(battery?.temperature_c, 1, "°C");
+    $("batteryRemaining").textContent = format(battery?.remaining_ah, 1, "Ah");
+    $("batteryCells").textContent = Number.isFinite(battery?.min_cell_v) && Number.isFinite(battery?.max_cell_v)
+      ? `${battery.min_cell_v.toFixed(3)}–${battery.max_cell_v.toFixed(3)} V` : "—";
+    $("batteryHealth").textContent = [battery?.status, battery?.health].filter(Boolean).join(" · ") || "—";
+    scheduleDraw();
+  }
+
+  async function getJson(path) {
+    const response = await fetch(path, { cache: "no-store" });
+    if (!response.ok) throw new Error(response.statusText);
+    return response.json();
+  }
+
   async function poll() {
     try {
-      const r = await fetch("/api/state", { cache: "no-store" });
-      S = await r.json();
+      S = await getJson("/api/state");
+      if (live && S.map_revision !== (MAP?.revision ?? null)) {
+        loadMap(S.map_revision === null ? null : await getJson("/api/map"));
+      }
       setConn(true);
-      renderTask(false);
-      updateLive();
+      if (live) {
+        updateMonitor();
+      } else {
+        renderTask(false);
+        updateLive();
+      }
     } catch (e) {
       setConn(false);
+      if (live) {
+        S = null;
+        updateMonitor();
+      }
     } finally {
-      setTimeout(poll, 150);
+      setTimeout(poll, live ? 250 : 150);
     }
   }
 
   async function init() {
     readColors();
-    renderTask(true);
-    [MAP, CFG] = await Promise.all([fetch("/api/map").then((r) => r.json()), fetch("/api/config").then((r) => r.json())]);
-    MAP.cells = Uint8Array.from(atob(MAP.data_b64), (c) => c.charCodeAt(0));
-    bounds = knownBounds();
-    buildMapImage();
     new ResizeObserver(resize).observe(canvas);
-    resize();
-    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readColors(); buildMapImage(); });
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+      readColors();
+      if (MAP) buildMapImage();
+      if (live) scheduleDraw();
+    });
+    if (live) {
+      canvas.classList.add("locked");
+      CFG = await getJson("/api/config");
+      resize();
+    } else {
+      renderTask(true);
+      const [grid, config] = await Promise.all([getJson("/api/map"), getJson("/api/config")]);
+      CFG = config;
+      loadMap(grid);
+      requestAnimationFrame(draw);
+    }
     poll();
-    requestAnimationFrame(draw);
   }
   init().catch((e) => { setConn(false); toast("Could not load the map: " + e.message); });
 })();

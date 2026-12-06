@@ -4,6 +4,7 @@ On the Jetson use --host 0.0.0.0 so phones/laptops on the same Wi-Fi can open it
 """
 import argparse
 import os
+from functools import wraps
 
 from flask import Flask, jsonify, render_template, request
 
@@ -23,7 +24,7 @@ def _body():
 
 @app.get("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", read_only=app.config.get("READ_ONLY", False))
 
 
 @app.get("/api/map")
@@ -41,7 +42,17 @@ def api_state():
     return jsonify(backend.get_state())
 
 
+def simulator_only(handler):
+    @wraps(handler)
+    def guarded(*args, **kwargs):
+        if app.config.get("READ_ONLY", False):
+            return jsonify(error="Live telemetry is read-only."), 405
+        return handler(*args, **kwargs)
+    return guarded
+
+
 @app.post("/api/propose")
+@simulator_only
 def api_propose():
     b = _body()
     try:
@@ -56,6 +67,7 @@ def api_propose():
 
 
 @app.post("/api/confirm")
+@simulator_only
 def api_confirm():
     try:
         backend.confirm(int(_body().get("id", -1)))
@@ -65,18 +77,21 @@ def api_confirm():
 
 
 @app.post("/api/cancel")
+@simulator_only
 def api_cancel():
     backend.cancel()
     return jsonify(ok=True)
 
 
 @app.post("/api/stop")
+@simulator_only
 def api_stop():
     backend.stop()
     return jsonify(ok=True)
 
 
 @app.post("/api/sim/box")
+@simulator_only
 def api_sim_box():
     try:
         backend.sim_box_at_spot()
@@ -86,6 +101,7 @@ def api_sim_box():
 
 
 @app.post("/api/sim/clear")
+@simulator_only
 def api_sim_clear():
     backend.sim_clear_boxes()
     return jsonify(ok=True)
@@ -99,15 +115,36 @@ def main():
     ap.add_argument("--plan-factor", type=int, default=3, help="planning grid = map resolution x this")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
+    ap.add_argument("--mode", choices=("sim", "live"), default="sim")
+    ap.add_argument("--map-topic", default="/map")
+    ap.add_argument("--map-volatile", action="store_true", help="for a volatile map publisher")
+    ap.add_argument("--map-frame", default="map")
+    ap.add_argument("--base-frame", default="base_link")
+    ap.add_argument("--odom-topic", default="/odom")
+    ap.add_argument("--path-topic", help="existing nav_msgs/Path in the map frame")
+    ap.add_argument("--nav-status-topic", help="existing NavigateToPose action status topic")
+    battery = ap.add_mutually_exclusive_group()
+    battery.add_argument("--battery-topic", help="existing sensor_msgs/BatteryState")
+    battery.add_argument("--battery-file", help="latest normalized battery sample JSON")
     args = ap.parse_args()
 
     global backend
-    grid = geo.load_map_yaml(args.map)
-    if args.speck_cells > 0:
-        grid, n = geo.remove_specks(grid, args.speck_cells)
-        print(f"Cleared {n} isolated obstacle specks (<= {args.speck_cells} cells).")
-    backend = MockBackend(grid, geo.downsample(grid, args.plan_factor))
-    app.run(host=args.host, port=args.port, threaded=True, debug=False)
+    app.config["READ_ONLY"] = args.mode == "live"
+    if app.config["READ_ONLY"]:
+        from live_backend import LiveBackend
+
+        backend = LiveBackend(args)
+    else:
+        grid = geo.load_map_yaml(args.map)
+        if args.speck_cells > 0:
+            grid, n = geo.remove_specks(grid, args.speck_cells)
+            print(f"Cleared {n} isolated obstacle specks (<= {args.speck_cells} cells).")
+        backend = MockBackend(grid, geo.downsample(grid, args.plan_factor))
+    try:
+        app.run(host=args.host, port=args.port, threaded=True, debug=False)
+    finally:
+        if app.config["READ_ONLY"]:
+            backend.close()
 
 
 if __name__ == "__main__":
