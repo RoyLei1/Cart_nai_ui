@@ -94,45 +94,10 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:18080 me4054@10.
 
 ## 3. 自动电池遥测
 
-Jetson 的 `tegrastats VDD_IN` 是模块功耗。整车电池卡需要 BMS 或电池侧仪表数据。
-
-### Jetson 直接从支持 Beken 协议的电池读取 BLE
-
-项目包含独立的 `ble_battery_read.py`。它只发送已知的 Beken 状态查询。
-先在手机 App 记下当前包电压、电流、SOC、温度和单体数量，再从手机 App 断开该电池的蓝牙连接，
-让 Jetson 接手。下面用当前车的电池名称尾号 `C03244` 作例子。换电池时按实际设备名或地址修改。
-
-```bash
-cd ~/cart-ui-preview
-python3 -m venv ~/cart-bms-venv
-~/cart-bms-venv/bin/python -m pip install 'bleak>=0.22,<4'
-bluetoothctl show
-~/cart-bms-venv/bin/python ble_battery_read.py scan C03244
-~/cart-bms-venv/bin/python ble_battery_read.py inspect C03244
-```
-
-核对设备身份和 `FFE0`、`FFE1` 通知以及 `FFE2` 查询通道后，再试读一帧。
-如果在手机 App 确认是八个单体，可以给读取命令加 `--cells 8`。
-
-```bash
-~/cart-bms-venv/bin/python ble_battery_read.py once C03244
-```
-
-核对首帧的电压、SOC 和温度与手机读数一致后，再开始约每两秒一次的持续采集。
-在另一个终端保持 `bash run_live.sh --battery-file ~/cart-battery.json` 运行。
-
-```bash
-~/cart-bms-venv/bin/python ble_battery_read.py watch C03244 |
-  python3 battery_telemetry.py ~/cart-battery.json
-```
-
-网页上的读数来源应显示为 BLE BMS，`observed_at` 应持续更新。断开时，采集终端会报错，
-网页会标示最近一条读数已过期。蓝牙服务不匹配或首帧无效时，先记录铭牌型号和固件版本，
-再确认厂家支持的 Linux SDK、只读 BLE 协议或网关。
-
-[Beken 状态协议参考实现](https://github.com/mkeguy106/bmsmon/blob/main/android/app/src/main/java/dev/joely/bmsmon/ble/BmsProtocol.kt)
-
-### 接收已有网关或另一台 Jetson 的电池读数
+手机 App 已能看到电池数据。先确认 App 名称和完整铭牌型号，以及厂家是否为该 BMS 固件
+提供 Linux SDK、BLE 只读规范或现有网关。确认能读电压、电流、SOC、温度、单体和告警，
+也确认手机和网关是否能同时连接。在这些信息确认前，可用手工样本验证网页链路。
+Jetson 的 `tegrastats VDD_IN` 是模块功耗。整车电池卡需要电池侧数据。
 
 若现有厂家网关能持续导出读数，让网关每秒输出一个 NDJSON 对象，字段使用 V、A、W、°C 和 Ah，
 放电电流使用负值。 `soc_pct` 使用 0–100。 `observed_at` 使用实际采样的 Unix 秒。
