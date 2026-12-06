@@ -226,6 +226,20 @@ E-stop 的 `Active` 或 `Inactive` 表示收到的反馈，不能替代物理急
 如果按钮使用工作区的自定义消息，启动网页前先 source 对应工作区的 `install/setup.bash`。
 网页数据在 `curl -fsS http://127.0.0.1:18080/api/state` 返回的 `device_health` 字段。
 
+## 停车原因与告警
+
+`Motion and stop reason` 根据新鲜的轮式里程计区分行驶、停稳和移动状态未知。
+停车依据来自底盘急停回读、驱动状态、碰撞监控或速度区域的事件，以及本次观察到的导航任务终态。
+导航成功、取消或中止是导航结果。控制器给出停车指令时，仍需里程计才能确认实车停稳。
+`Alerts` 汇总 ROS Diagnostics、传感器错误和遥测异常，展开后可查看过去五分钟的控制器事件。
+
+Arduino 底盘驱动可以把现有串口状态帧中的 `estop_active`、`drive_state`、`d12_pressed` 和
+`d13_pressed` 发布为 `/cart/status` 上的 `std_msgs/msg/String` JSON。急停回读为 true
+表示常闭回路打开，原因可能是按下急停或断线。Home 按钮的物理接线核实后，需为底盘驱动
+设置 `home_button_pin` 为 12 或 13，它才会在状态里提供 `home_pressed`。
+网页配置中的两个按钮都可以使用 `/cart/status`，字段分别为 `estop_active` 和 `home_pressed`，
+有效值均为布尔型 true。底盘驱动下次按团队流程启动后，再确认话题和实车反馈。
+
 ## 5. 实车导航进度的后续接口
 
 模拟版的点击、请求停车建议和确认仍可以在模拟模式下演示。

@@ -53,8 +53,21 @@
 
       {% if read_only %}
       <div class="card">
+        <h2>Motion and stop reason</h2>
+        <p class="report-reason" id="stopReason" aria-live="polite">Waiting for motion telemetry</p>
+        <p class="muted" id="stopDetail"></p>
+      </div>
+      <div class="card">
         <h2>Physical buttons</h2>
         <div id="buttonHealth" aria-live="polite">Waiting for button telemetry</div>
+      </div>
+      <div class="card">
+        <h2>Alerts</h2>
+        <div id="activeAlerts" class="report-list">Waiting for alerts</div>
+        <details class="recent-events">
+          <summary>Recent controller events</summary>
+          <div id="recentEvents" class="report-list"></div>
+        </details>
       </div>
       <div class="card">
         <h2>Battery</h2>

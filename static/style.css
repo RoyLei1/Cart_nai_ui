@@ -138,6 +138,10 @@ body[data-mode="live"] { --panel-width: 400px; }
 .device-row .badge.err { color: var(--err); }
 .device-topic { display: block; color: var(--muted); font-size: 12px; }
 .device-detail { grid-column: 1 / -1; }
+.report-reason { margin: 0; font-weight: 650; }
+.report-list { max-height: 210px; overflow-y: auto; }
+.recent-events { margin-top: 10px; font-size: 13px; }
+.recent-events summary { cursor: pointer; color: var(--muted); }
 
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 8px 0 0; font-size: 14px; }
 .kv dt { color: var(--muted); }

@@ -125,7 +125,8 @@ def main():
     ap.add_argument("--scan-topics", default="/scan",
                     help="comma-separated sensor_msgs/LaserScan topics drawn as live points ('' to skip)")
     ap.add_argument("--goal-topic", default="/goal_pose", help="geometry_msgs/PoseStamped goal ('' to skip)")
-    ap.add_argument("--nav-status-topic", help="existing NavigateToPose action status topic")
+    ap.add_argument("--nav-status-topic", default="/navigate_to_pose/_action/status",
+                    help="existing NavigateToPose status topic ('' to skip)")
     battery = ap.add_mutually_exclusive_group()
     battery.add_argument("--battery-topic", help="existing sensor_msgs/BatteryState")
     battery.add_argument("--battery-file", help="latest normalized battery sample JSON")

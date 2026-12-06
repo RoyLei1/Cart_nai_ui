@@ -164,11 +164,12 @@ class CartHealth:
         button_rows = []
         for name, entry in self.buttons.items():
             if "topic" not in entry:
-                button_rows.append({"label": entry["label"], "status": "Not configured", "level": "unknown",
+                button_rows.append({"button": name, "label": entry["label"], "status": "Not configured", "level": "unknown",
                                     "detail": "No verified ROS feedback topic configured"})
                 continue
             self.subscribe(name, entry, button=True)
             row = self.topic_state(name, entry, now)
+            row["button"] = name
             if row["level"] == "ok":
                 active = self.samples[name][1]
                 if active is None:

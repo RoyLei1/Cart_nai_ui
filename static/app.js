@@ -460,6 +460,20 @@
   function updateMonitor() {
     const pose = S?.robot, velocity = S?.velocity, battery = S?.battery;
     const devices = S?.device_health;
+    const reports = S?.reports;
+    const stop = reports?.stop;
+    $("stopReason").textContent = stop ? [stop.motion, stop.reason].filter(Boolean).join(" · ") : "Waiting for motion telemetry";
+    $("stopDetail").textContent = stop ? [stop.detail, stop.source].filter(Boolean).join(" · ") : "";
+    const alertRows = reports?.active.map((row) => ({
+      ...row, status: row.status || (row.level === "error" ? "Error" : "Warning"),
+    }));
+    const eventRows = reports?.recent.map((event) => ({
+      ...event,
+      topic: new Date(event.at * 1000).toLocaleTimeString(),
+      status: { error: "Error", warn: "Warning", info: "Info" }[event.level],
+    }));
+    renderDeviceRows("activeAlerts", alertRows, S ? "No active alerts" : "Connection lost");
+    renderDeviceRows("recentEvents", eventRows, S ? "No events in the past five minutes" : "Connection lost");
     renderDeviceRows("buttonHealth", devices?.buttons, S ? "No button telemetry" : "Connection lost");
     renderDeviceRows("sensorHealth", devices?.sensors, S ? "No sensor streams discovered" : "Connection lost");
     $("healthError").textContent = devices?.error || "";
