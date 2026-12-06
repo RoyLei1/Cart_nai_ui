@@ -9,13 +9,37 @@ from pathlib import Path
 
 BUTTON_NAMES = {"estop": "E-stop", "home": "Home button"}
 SENSOR_NAMES = {
-    "sensor_msgs/msg/LaserScan": "LiDAR scan",
+    "sensor_msgs/msg/LaserScan": "LiDAR",
     "sensor_msgs/msg/Imu": "IMU",
-    "sensor_msgs/msg/CameraInfo": "Camera info",
+    "sensor_msgs/msg/CameraInfo": "Camera",
     "sensor_msgs/msg/Range": "Range sensor",
     "sensor_msgs/msg/MagneticField": "Magnetometer",
     "sensor_msgs/msg/NavSatFix": "GNSS",
 }
+
+
+def sensor_label(msg_type, topic):
+    name = SENSOR_NAMES[msg_type]
+    tokens = set(re.findall(r"[a-z]+", topic.lower()))
+    if msg_type == "sensor_msgs/msg/CameraInfo":
+        if "depth" in tokens:
+            return "Depth Camera"
+        if tokens & {"color", "colour", "rgb"}:
+            return "RGB Camera"
+        if tokens & {"ir", "infra", "infrared"}:
+            return "Infrared Camera"
+    if msg_type == "sensor_msgs/msg/LaserScan":
+        if tokens & {"combined", "fused", "merge", "merged"}:
+            return "Combined LiDAR"
+        if "back" in tokens:
+            tokens.add("rear")
+        ends = tokens & {"front", "rear"}
+        sides = tokens & {"left", "right"}
+        if len(ends) <= 1 and len(sides) <= 1 and (ends or sides):
+            position = "-".join(sorted(ends) + sorted(sides)).capitalize()
+            return f"{position} LiDAR"
+        return "LiDAR (location unassigned)"
+    return name
 
 
 def timeout_for(entry):
@@ -135,7 +159,7 @@ class CartHealth:
         for topic, types in self.node.get_topic_names_and_types():
             if topic not in self.sensors and len(types) == 1 and types[0] in SENSOR_NAMES:
                 msg_type = types[0]
-                self.sensors[topic] = {"type": msg_type, "label": f"{SENSOR_NAMES[msg_type]} · {topic}"}
+                self.sensors[topic] = {"type": msg_type, "label": sensor_label(msg_type, topic)}
 
         button_rows = []
         for name, entry in self.buttons.items():
@@ -148,7 +172,7 @@ class CartHealth:
             if row["level"] == "ok":
                 active = self.samples[name][1]
                 if active is None:
-                    row.update(status="Unknown", level="warn", detail=f"Invalid feedback on {entry['topic']}")
+                    row.update(status="Unknown", level="warn", detail="Invalid button feedback")
                 elif name == "estop":
                     row.update(status="Active" if active else "Inactive", level="error" if active else "unknown")
                 else:
@@ -166,10 +190,10 @@ class CartHealth:
                 try:
                     present = path.is_char_device()
                 except OSError:
-                    row["detail"] += " · Cannot check serial device"
+                    row["detail"] = " · ".join(filter(None, (row["detail"], "Cannot check serial device")))
                 else:
                     if not present:
-                        row.update(status="USB device missing", level="error", detail=f"{topic} · {path.name}")
+                        row.update(status="USB device missing", level="error", detail=path.name)
             sensor_rows.append(row)
 
         with self.lock:
@@ -178,7 +202,7 @@ class CartHealth:
 
     def topic_state(self, key, entry, now):
         topic = entry["topic"]
-        status, level, detail = "Receiving", "ok", topic
+        status, level, detail = "Receiving", "ok", ""
         sample = self.samples.get(key)
         if key in self.subscription_errors:
             status, level, detail = "Subscription error", "error", self.subscription_errors[key]
@@ -189,8 +213,8 @@ class CartHealth:
         elif sample is None:
             status, level = "Waiting for data", "warn"
         elif now - sample[0] > timeout_for(entry):
-            status, level, detail = "No recent data", "error", f"{topic} · last received {now - sample[0]:.1f} s ago"
-        return {"label": entry["label"], "status": status, "level": level, "detail": detail}
+            status, level, detail = "No recent data", "error", f"Last received {now - sample[0]:.1f} s ago"
+        return {"label": entry["label"], "topic": topic, "status": status, "level": level, "detail": detail}
 
     def snapshot(self):
         with self.lock:

@@ -167,6 +167,8 @@ python3 ros_battery_stream.py /battery_state |
 LiDAR 行分别显示发布者消失或消息超时。要让四个 LiDAR 在启动时都显示，并单独识别哪个 USB 设备消失，
 在本目录创建 `cart_health.local.json`，用四个已验证的扫描话题和各自稳定的串口别名填表。
 优先使用 `/dev/serial/by-id/`，也可使用核实过的 `/dev/serial/by-path/`。
+网页把设备名称和 ROS 话题分两行显示。话题中有明确方向时，LiDAR 会显示例如 `Front-left LiDAR`。
+如果话题只有编号或位置不明确，用配置中的 `label` 填写实车上的安装位置。
 USB 设备消失可能来自拔线、Hub 掉电或 USB 枚举故障。另一路传感器发布正常时仍会单独显示。
 
 在 Jetson 上用同一 ROS 环境做只读检查：

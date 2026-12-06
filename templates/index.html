@@ -57,11 +57,6 @@
         <div id="buttonHealth" aria-live="polite">Waiting for button telemetry</div>
       </div>
       <div class="card">
-        <h2>Sensors</h2>
-        <p class="muted" id="healthError" hidden></p>
-        <div id="sensorHealth">Waiting for sensor telemetry</div>
-      </div>
-      <div class="card">
         <h2>Battery</h2>
         <p class="muted" id="batterySource">Waiting for battery telemetry</p>
         <dl class="kv">
@@ -74,6 +69,11 @@
           <dt>Cell voltage</dt><dd id="batteryCells">—</dd>
           <dt>Health</dt><dd id="batteryHealth">—</dd>
         </dl>
+      </div>
+      <div class="card">
+        <h2>Sensors</h2>
+        <p class="muted" id="healthError" hidden></p>
+        <div id="sensorHealth">Waiting for sensor telemetry</div>
       </div>
       {% else %}
       <div class="card">

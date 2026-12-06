@@ -431,17 +431,28 @@
     container.replaceChildren(...rows.map((row) => {
       const item = document.createElement("div");
       item.className = "device-row";
+      const identity = document.createElement("div");
       const name = document.createElement("strong");
       name.textContent = row.label;
+      identity.append(name);
+      if (row.topic) {
+        const topic = document.createElement("small");
+        topic.className = "device-topic";
+        topic.textContent = row.topic;
+        identity.append(topic);
+      }
       const status = document.createElement("span");
       status.className = "badge";
       const tone = { ok: "ok", warn: "warn", error: "err" }[row.level];
       if (tone) status.classList.add(tone);
       status.textContent = row.status;
-      const detail = document.createElement("small");
-      detail.className = "muted";
-      detail.textContent = row.detail;
-      item.append(name, status, detail);
+      item.append(identity, status);
+      if (row.detail) {
+        const detail = document.createElement("small");
+        detail.className = "device-detail muted";
+        detail.textContent = row.detail;
+        item.append(detail);
+      }
       return item;
     }));
   }
