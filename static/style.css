@@ -125,6 +125,17 @@ body {
 }
 .badge.ok { color: var(--ok); } .badge.warn { color: var(--warn); } .badge.err { color: var(--err); } .badge.busy { color: var(--accent); }
 
+.device-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px;
+  align-items: start; padding: 6px 0; overflow-wrap: anywhere;
+}
+.device-row + .device-row { border-top: 1px solid var(--border); }
+.device-row .badge { margin: 0; color: var(--muted); }
+.device-row .badge.ok { color: var(--ok); }
+.device-row .badge.warn { color: var(--warn); }
+.device-row .badge.err { color: var(--err); }
+.device-row small { grid-column: 1 / -1; }
+
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 8px 0 0; font-size: 14px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; font-variant-numeric: tabular-nums; }

@@ -11,6 +11,7 @@ from pathlib import Path as FilePath
 
 import geometry
 from battery_telemetry import from_ros_battery, normalize
+from cart_health import CartHealth
 
 
 def stamp_seconds(stamp):
@@ -80,6 +81,8 @@ class LiveBackend:
                                           self.receive_nav_status, status_qos)
         if options.battery_topic:
             self.node.create_subscription(BatteryState, options.battery_topic, self.receive_battery, sensor_qos)
+        self.device_health = CartHealth(self.node, FilePath(__file__).with_name("cart_health.local.json"))
+        self.node.create_timer(1.0, self.device_health.refresh)
         self.node.create_timer(0.2, self.update)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
@@ -246,6 +249,7 @@ class LiveBackend:
                 "pose_status": self.pose_status if robot or not self.pose else "TF stale",
                 "odom_status": self.odom_status if velocity or not self.odom else "Odometry stale",
                 "robot": robot, "velocity": velocity, "battery": battery,
+                "device_health": self.device_health.snapshot(),
                 "nav_status": self.nav_status,
                 "trail": list(self.trail), "boxes": [],
                 "path": self.path[0] if path_age is not None and path_age <= 5 else [],

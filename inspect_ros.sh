@@ -12,7 +12,9 @@ printf '\nNodes\n'
 timeout 8s ros2 node list
 printf '\nRelevant topics, including action status\n'
 timeout 8s ros2 topic list -t --include-hidden-topics |
-  grep -Ei 'OccupancyGrid|Odometry|Path|BatteryState|LaserScan|sensor_msgs/msg/Imu|battery|bms|/tf([_[:space:]]|$)|/clock|navigate_to_pose|cmd_vel'
+  grep -Ei 'OccupancyGrid|Odometry|Path|BatteryState|LaserScan|CameraInfo|sensor_msgs/msg/Imu|battery|bms|e[_-]?stop|emergency|button|home|safety|/tf([_[:space:]]|$)|/clock|navigate_to_pose|cmd_vel'
+printf '\nSerial device IDs and physical USB paths\n'
+ls -l /dev/serial/by-id/ /dev/serial/by-path/ 2>/dev/null || true
 printf '\nExisting actions\n'
 timeout 8s ros2 action list -t
 printf '\nTF %s -> %s\n' "$map_frame" "$odom_frame"

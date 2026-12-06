@@ -399,8 +399,40 @@
     $("connText").textContent = on ? "Connected" : "Connection lost";
   }
 
+  function renderDeviceRows(id, rows, empty) {
+    const container = $(id);
+    const key = JSON.stringify([rows, empty]);
+    if (container.dataset.healthKey === key) return;
+    container.dataset.healthKey = key;
+    if (!rows?.length) {
+      container.textContent = empty;
+      return;
+    }
+    container.replaceChildren(...rows.map((row) => {
+      const item = document.createElement("div");
+      item.className = "device-row";
+      const name = document.createElement("strong");
+      name.textContent = row.label;
+      const status = document.createElement("span");
+      status.className = "badge";
+      const tone = { ok: "ok", warn: "warn", error: "err" }[row.level];
+      if (tone) status.classList.add(tone);
+      status.textContent = row.status;
+      const detail = document.createElement("small");
+      detail.className = "muted";
+      detail.textContent = row.detail;
+      item.append(name, status, detail);
+      return item;
+    }));
+  }
+
   function updateMonitor() {
     const pose = S?.robot, velocity = S?.velocity, battery = S?.battery;
+    const devices = S?.device_health;
+    renderDeviceRows("buttonHealth", devices?.buttons, S ? "No button telemetry" : "Connection lost");
+    renderDeviceRows("sensorHealth", devices?.sensors, S ? "No sensor streams discovered" : "Connection lost");
+    $("healthError").textContent = devices?.error || "";
+    $("healthError").hidden = !devices?.error;
     const format = (value, digits, unit) => Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : "—";
     $("mapHint").textContent = S ? `${S.map_status} · ${S.pose_status}` : "Telemetry connection lost";
     $("poseSource").textContent = S ? `${S.pose_status} · ${S.odom_status}` : "Telemetry connection lost";

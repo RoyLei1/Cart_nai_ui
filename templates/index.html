@@ -53,6 +53,15 @@
 
       {% if read_only %}
       <div class="card">
+        <h2>Physical buttons</h2>
+        <div id="buttonHealth" aria-live="polite">Waiting for button telemetry</div>
+      </div>
+      <div class="card">
+        <h2>Sensors</h2>
+        <p class="muted" id="healthError" hidden></p>
+        <div id="sensorHealth">Waiting for sensor telemetry</div>
+      </div>
+      <div class="card">
         <h2>Battery</h2>
         <p class="muted" id="batterySource">Waiting for battery telemetry</p>
         <dl class="kv">

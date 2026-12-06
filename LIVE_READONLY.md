@@ -155,7 +155,71 @@ python3 ros_battery_stream.py /battery_state |
 网页 Jetson 运行 `bash run_live.sh --battery-file ~/cart-battery.json`。
 接收端原子替换样本文件，按实际读数时间显示。超过八秒标成旧数据。
 
-## 4. 实车导航进度的后续接口
+## 4. 实体按钮与传感器状态
+
+实车页面自动发现 ROS 图里的 LaserScan、Imu、CameraInfo、Range、MagneticField 和 NavSatFix 数据流。
+除按钮反馈外，监控只检查收到消息的时间。CameraInfo 表示相机内参流，不能验证图像帧质量。
+LiDAR 行分别显示发布者消失或消息超时。要让四个 LiDAR 在启动时都显示，并单独识别哪个 USB 设备消失，
+在本目录创建 `cart_health.local.json`，用四个已验证的扫描话题和各自稳定的串口别名填表。
+优先使用 `/dev/serial/by-id/`，也可使用核实过的 `/dev/serial/by-path/`。
+USB 设备消失可能来自拔线、Hub 掉电或 USB 枚举故障。另一路传感器发布正常时仍会单独显示。
+
+在 Jetson 上用同一 ROS 环境做只读检查：
+
+```bash
+source /opt/ros/jazzy/setup.bash
+ros2 topic list -t | grep -Ei 'estop|e[_-]stop|emergency|home|button|safety|LaserScan|CameraInfo|sensor_msgs/msg/Imu'
+ros2 node list | grep -Ei 'lidar|rplidar|button|safety|gpio'
+ls -l /dev/serial/by-id/ /dev/serial/by-path/ 2>/dev/null
+```
+
+对每个实际扫描话题运行 `ros2 topic info -v <扫描话题>` 确认发布节点。
+如果节点公开了这个参数，用 `ros2 param get <发布节点> serial_port` 对照串口别名。
+如果参数返回 `/dev/ttyUSBn`，用上述列表找同一目标的稳定别名，并核对实际安装位置。
+ROS 图可能包含融合后的 `/scan`。四个硬件条目应分别使用四路原始话题。
+
+实体 E-stop 和 Home 需要队友现有驱动发布**当前读回状态**。先核对话题类型、字段、有效值和实际发布周期。
+支持 `std_msgs/msg/Bool`、已安装的自定义消息字段、以及 `std_msgs/msg/String` 里的 JSON 字段。
+一条只有按下事件的消息无法表示当前电平。只有事件且没有周期性读回时，网页会标示未知或超时。
+E-stop 的 `Active` 或 `Inactive` 表示收到的反馈，不能替代物理急停和现场安全确认。
+
+下面条目是配置格式示例。把话题和串口替换成实机核实的值，为其余三台 LiDAR 各加一项。
+布尔值和数字必须与消息字段类型一致，`active_value` 要按证实的极性写。未确认的按钮先从配置里省略。
+
+```json
+{
+  "buttons": {
+    "estop": {
+      "topic": "/example/estop_feedback",
+      "type": "std_msgs/msg/Bool",
+      "field": "data",
+      "active_value": true,
+      "timeout_s": 2
+    },
+    "home": {
+      "topic": "/example/home_feedback",
+      "type": "std_msgs/msg/Bool",
+      "field": "data",
+      "active_value": true,
+      "timeout_s": 2
+    }
+  },
+  "sensors": {
+    "/example/lidar/front/scan": {
+      "label": "Front LiDAR",
+      "type": "sensor_msgs/msg/LaserScan",
+      "device": "/dev/serial/by-id/REPLACE_WITH_VERIFIED_ID",
+      "timeout_s": 2
+    }
+  }
+}
+```
+
+应用配置时只重启预览，仍用 `bash run_live.sh --battery-file ~/cart-battery.json`。
+如果按钮使用工作区的自定义消息，启动网页前先 source 对应工作区的 `install/setup.bash`。
+网页数据在 `curl -fsS http://127.0.0.1:18080/api/state` 返回的 `device_health` 字段。
+
+## 5. 实车导航进度的后续接口
 
 模拟版的点击、请求停车建议和确认仍可以在模拟模式下演示。
 后续给实车开放控制时，操作员选点应用最终导航地图的坐标系，停车决策由有实车 footprint
