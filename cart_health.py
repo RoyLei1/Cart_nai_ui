@@ -78,11 +78,12 @@ def button_value(message, field, active_value):
 
 
 class CartHealth:
-    def __init__(self, node, config_path):
+    def __init__(self, node, config_path, drawn_scans=()):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from rosidl_runtime_py.utilities import get_message
 
         self.node = node
+        self.drawn_scans = frozenset(drawn_scans)
         self.message_class = get_message
         self.qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.lock = threading.Lock()
@@ -103,6 +104,9 @@ class CartHealth:
         self.subscriptions = {}
         self.subscription_errors = {}
         self.refresh()
+
+    def receive_scan(self, topic):
+        self.samples[topic] = (time.monotonic(), None)
 
     def subscribe(self, key, entry, *, button=False):
         if key in self.subscriptions or key in self.subscription_errors:
@@ -154,7 +158,8 @@ class CartHealth:
         sensor_rows = []
         for topic, entry in sorted(self.sensors.items()):
             entry = {**entry, "topic": topic}
-            self.subscribe(topic, entry)
+            if topic not in self.drawn_scans or entry["type"] != "sensor_msgs/msg/LaserScan":
+                self.subscribe(topic, entry)
             row = self.topic_state(topic, entry, now)
             if "device" in entry:
                 path = Path(entry["device"])

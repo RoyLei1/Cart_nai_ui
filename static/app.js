@@ -200,6 +200,26 @@
       ctx.fillRect(a, b, c - a, d - b);
     }
 
+    // live lidar points (map frame)
+    if (live && S.scan && S.scan.length) {
+      ctx.fillStyle = colors.bad; ctx.globalAlpha = 0.8;
+      const d = Math.max(1.5, Math.min(3, 0.03 * view.scale));
+      for (let k = 0; k + 1 < S.scan.length; k += 2) {
+        const [sx, sy] = w2s(S.scan[k], S.scan[k + 1]);
+        ctx.fillRect(sx - d / 2, sy - d / 2, d, d);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // current navigation goal
+    if (live && S.goal) {
+      const [gx, gy] = w2s(S.goal.x, S.goal.y);
+      ctx.strokeStyle = colors.spot; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(gx, gy, 8, 0, Math.PI * 2); ctx.stroke();
+      const [ex, ey] = w2s(S.goal.x + Math.cos(S.goal.yaw) * 0.6, S.goal.y + Math.sin(S.goal.yaw) * 0.6);
+      arrow(gx, gy, ex, ey, colors.spot, 2);
+    }
+
     // path
     if (live) drawPath(S.trail, colors.accent);
     drawPath(S.path, live ? colors.spot : colors.accent, S.active ? [] : [8, 6]);
@@ -434,7 +454,9 @@
     $("healthError").textContent = devices?.error || "";
     $("healthError").hidden = !devices?.error;
     const format = (value, digits, unit) => Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : "—";
-    $("mapHint").textContent = S ? `${S.map_status} · ${S.pose_status}` : "Telemetry connection lost";
+    const mapAge = Number.isFinite(S?.map_age_s) ? ` · mapping: map age ${Math.round(S.map_age_s)} s` : "";
+    const scanInfo = S?.scan?.length ? ` · ${S.scan.length / 2} lidar points` : "";
+    $("mapHint").textContent = S ? `${S.map_status}${mapAge} · ${S.pose_status}${scanInfo}` : "Telemetry connection lost";
     $("poseSource").textContent = S ? `${S.pose_status} · ${S.odom_status}` : "Telemetry connection lost";
     $("kvPos").textContent = pose ? `${pose.x.toFixed(2)}, ${pose.y.toFixed(2)} m` : "—";
     $("kvYaw").textContent = pose ? fmtDeg(pose.yaw) : "—";

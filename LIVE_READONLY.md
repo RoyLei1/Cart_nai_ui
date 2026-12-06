@@ -78,8 +78,10 @@ bash run_live.sh --battery-file ~/cart-battery.json
 bash run_live.sh --map-topic /map --base-frame base_link --odom-topic /odometry/filtered --battery-topic /battery_state
 ```
 
-仅确认已有 `nav_msgs/Path` 且 frame 与地图一致时，可追加 `--path-topic /plan`。
-这条计划线五秒未更新会隐藏。若团队已运行 Nav2 并确认标准 action status 话题，
+默认读取 `/plan`、`/scan` 和 `/goal_pose`。可以分别用 `--path-topic`、`--scan-topics`、
+`--goal-topic` 更改话题。传空字符串可关闭对应图层，`--scan-topics` 支持逗号分隔多路扫描。
+扫描点需要能变换到地图坐标系。目标和计划应使用地图 frame。计划线五秒未更新会隐藏。
+若团队已运行 Nav2 并确认标准 action status 话题，
 可追加 `--nav-status-topic /navigate_to_pose/_action/status`，显示最新目标的实际状态。
 实测轨迹和车头朝向来自 TF。界面不会从零速度推断“已到达”。
 浏览器每约 250 ms 获取一次短状态。栅格改变时才发送更新的地图。
@@ -94,7 +96,10 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:18080 me4054@10.
 
 ## 3. 自动电池遥测
 
-Jetson 的 `tegrastats VDD_IN` 是模块功耗。整车电池卡需要 BMS 或电池侧仪表数据。
+手机 App 已能看到电池数据。先确认 App 名称和完整铭牌型号，以及厂家是否为该 BMS 固件
+提供 Linux SDK、BLE 只读规范或现有网关。确认能读电压、电流、SOC、温度、单体和告警，
+也确认手机和网关是否能同时连接。在这些信息确认前，可用手工样本验证网页链路。
+Jetson 的 `tegrastats VDD_IN` 是模块功耗。整车电池卡需要电池侧数据。
 
 ### Jetson 直接从支持 Beken 协议的电池读取 BLE
 

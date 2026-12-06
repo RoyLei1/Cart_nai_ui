@@ -40,13 +40,14 @@ test step 4.
 | `app.py` | Flask routes: `/api/map`, `/api/config`, `/api/state`, `/api/propose`, `/api/confirm`, `/api/cancel`, `/api/stop` |
 | `geometry.py` | Map loading, footprint collision check, planner, **parking-spot selection** (`propose_parking`) |
 | `mock_backend.py` | Simulated cart: state machine, driving, settling, blocked-spot handling |
-| `live_backend.py`, `run_live.sh` | Read-only ROS map, pose, odometry, and battery monitor |
+| `live_backend.py`, `run_live.sh` | Read-only ROS map, pose, odometry, scans, navigation goal, and battery |
+| `cart_health.py` | Physical button feedback and individual sensor stream status |
 | `ble_battery_read.py`, `battery_telemetry.py` | Beken status-only BLE reader and battery sample receiver |
 | `templates/index.html`, `static/` | The page (canvas map + side panel), polling `/api/state` about every 150 ms |
 
 ## Moving to the real cart
 The read-only ROS monitor is available through `bash run_live.sh`. See
-[LIVE_READONLY.md](LIVE_READONLY.md) for deployment, topic checks and battery integration.
+[LIVE_READONLY.md](LIVE_READONLY.md) for deployment, sensor and button configuration, and battery integration.
 The following is the design for a future, separately commissioned control mode:
 
 | Method | ROS side |

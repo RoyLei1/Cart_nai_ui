@@ -121,7 +121,10 @@ def main():
     ap.add_argument("--map-frame", default="map")
     ap.add_argument("--base-frame", default="base_link")
     ap.add_argument("--odom-topic", default="/odom")
-    ap.add_argument("--path-topic", help="existing nav_msgs/Path in the map frame")
+    ap.add_argument("--path-topic", default="/plan", help="nav_msgs/Path in the map frame ('' to skip)")
+    ap.add_argument("--scan-topics", default="/scan",
+                    help="comma-separated sensor_msgs/LaserScan topics drawn as live points ('' to skip)")
+    ap.add_argument("--goal-topic", default="/goal_pose", help="geometry_msgs/PoseStamped goal ('' to skip)")
     ap.add_argument("--nav-status-topic", help="existing NavigateToPose action status topic")
     battery = ap.add_mutually_exclusive_group()
     battery.add_argument("--battery-topic", help="existing sensor_msgs/BatteryState")

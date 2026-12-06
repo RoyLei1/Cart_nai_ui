@@ -35,12 +35,13 @@ class LiveBackend:
     def __init__(self, options):
         import rclpy
         from action_msgs.msg import GoalStatusArray
+        from geometry_msgs.msg import PoseStamped
         from nav_msgs.msg import OccupancyGrid, Odometry, Path
         from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from rclpy.signals import SignalHandlerOptions
         from rclpy.time import Time
-        from sensor_msgs.msg import BatteryState
+        from sensor_msgs.msg import BatteryState, LaserScan
         from tf2_ros import Buffer, TransformException, TransformListener
 
         self.ros = rclpy
@@ -63,6 +64,11 @@ class LiveBackend:
         self.pose_status = "Waiting for map-to-base TF"
         self.odom_status = f"Waiting for {options.odom_topic}"
         self.trail = deque(maxlen=160)
+        self.map_received = None              # wall time of the last /map message
+        self.scans = {}                       # topic -> latest LaserScan
+        self.scan_points = []                 # flat [x0, y0, x1, y1, ...] in the map frame
+        self.scan_stamp = None
+        self.goal = None
 
         rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
         self.node = rclpy.create_node("cart_ui_monitor", enable_rosout=False, start_parameter_services=False)
@@ -79,9 +85,18 @@ class LiveBackend:
             status_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.node.create_subscription(GoalStatusArray, options.nav_status_topic,
                                           self.receive_nav_status, status_qos)
+        scan_topics = dict.fromkeys(t.strip() for t in (options.scan_topics or "").split(",") if t.strip())
+        for topic in scan_topics:
+            self.node.create_subscription(
+                LaserScan, topic, lambda message, name=topic: self.receive_scan(name, message), sensor_qos,
+            )
+        if options.goal_topic:
+            self.node.create_subscription(PoseStamped, options.goal_topic, self.receive_goal, 10)
         if options.battery_topic:
             self.node.create_subscription(BatteryState, options.battery_topic, self.receive_battery, sensor_qos)
-        self.device_health = CartHealth(self.node, FilePath(__file__).with_name("cart_health.local.json"))
+        self.device_health = CartHealth(
+            self.node, FilePath(__file__).with_name("cart_health.local.json"), scan_topics,
+        )
         self.node.create_timer(1.0, self.device_health.refresh)
         self.node.create_timer(0.2, self.update)
         self.executor = SingleThreadedExecutor()
@@ -105,6 +120,53 @@ class LiveBackend:
 
     def receive_map(self, message):
         self.pending_map = message
+        self.map_received = time.time()
+
+    def receive_goal(self, message):
+        if message.header.frame_id.lstrip("/") != self.map_frame:
+            return
+        p = message.pose
+        yaw = yaw_of(p.orientation)
+        if yaw is None or not math.isfinite(p.position.x) or not math.isfinite(p.position.y):
+            return
+        with self.lock:
+            self.goal = {"x": p.position.x, "y": p.position.y, "yaw": yaw, "stamp": time.time()}
+
+    def receive_scan(self, topic, message):
+        self.scans[topic] = message
+        self.device_health.receive_scan(topic)
+
+    def update_scans(self, max_range=12.0, per_scan=360):
+        """Latest scan of each topic, transformed into the map frame (read-only, ~5 Hz)."""
+        points, now, newest = [], time.time(), None
+        for message in list(self.scans.values()):
+            stamp = stamp_seconds(message.header.stamp)
+            age = age_seconds(stamp, now)
+            if age is None or age > 1.0:
+                continue
+            try:
+                tf = self.buffer.lookup_transform(self.map_frame, message.header.frame_id.lstrip("/"),
+                                                  self.latest_time)
+            except self.transform_error:
+                continue
+            tyaw = yaw_of(tf.transform.rotation)
+            if tyaw is None:
+                continue
+            tx, ty = tf.transform.translation.x, tf.transform.translation.y
+            c, s = math.cos(tyaw), math.sin(tyaw)
+            step = max(1, math.ceil(len(message.ranges) / per_scan))
+            lo, hi = max(message.range_min, 0.02), min(message.range_max or max_range, max_range)
+            for k in range(0, len(message.ranges), step):
+                r = message.ranges[k]
+                if not math.isfinite(r) or r < lo or r > hi:
+                    continue
+                a = message.angle_min + k * message.angle_increment
+                lx, ly = r * math.cos(a), r * math.sin(a)
+                points.append(round(tx + c * lx - s * ly, 3))
+                points.append(round(ty + s * lx + c * ly, 3))
+            newest = stamp if newest is None else max(newest, stamp)
+        with self.lock:
+            self.scan_points, self.scan_stamp = points, newest
 
     def update_map(self):
         if self.pending_map is None or time.monotonic() < self.next_map_read:
@@ -201,6 +263,7 @@ class LiveBackend:
     def update(self):
         self.update_map()
         self.update_battery_file()
+        self.update_scans()
         try:
             transform = self.buffer.lookup_transform(self.map_frame, self.base_frame, self.latest_time)
         except self.transform_error:
@@ -242,6 +305,7 @@ class LiveBackend:
                 battery = {**self.battery, "age_s": battery_age,
                            "stale": battery_age is None or battery_age > 8}
             path_age = age_seconds(self.path[1], now) if self.path else None
+            scan_age = age_seconds(self.scan_stamp, now) if self.scan_stamp else None
             return {
                 "state": "MONITOR", "label": "Live · read-only",
                 "map_revision": self.map_revision if self.grid is not None else None,
@@ -253,4 +317,7 @@ class LiveBackend:
                 "nav_status": self.nav_status,
                 "trail": list(self.trail), "boxes": [],
                 "path": self.path[0] if path_age is not None and path_age <= 5 else [],
+                "map_age_s": None if self.map_received is None else now - self.map_received,
+                "scan": self.scan_points if scan_age is not None and scan_age <= 1.0 else [],
+                "goal": self.goal,
             }
