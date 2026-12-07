@@ -3,6 +3,7 @@
 import base64
 import json
 import math
+import os
 import threading
 import time
 from array import array
@@ -139,7 +140,18 @@ class LiveBackend:
         self.node.create_timer(0.2, self.update)
         if scan_topics:
             self.node.create_timer(0.5, self.update_scans)
-        self.executor = SingleThreadedExecutor()
+        # This executor belongs only to the dashboard monitor. Older Jazzy
+        # installations and the explicit rollback switch use the stock executor.
+        executor_factory = SingleThreadedExecutor
+        if os.environ.get("CART_UI_ROS_EXECUTOR") != "single":
+            try:
+                from rclpy.experimental import EventsExecutor
+            except ImportError:
+                pass
+            else:
+                executor_factory = EventsExecutor
+        self.executor = executor_factory()
+        print(f"Cart UI ROS executor: {type(self.executor).__name__}", flush=True)
         self.executor.add_node(self.node)
 
         def spin():
