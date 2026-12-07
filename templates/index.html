@@ -11,7 +11,9 @@
     <div class="brand">Cart Navigation</div>
     <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting…</span></div>
     <div class="chip" id="stateChip">{{ 'Live · read-only' if read_only else '—' }}</div>
-    {% if not read_only %}
+    {% if read_only %}
+    <button class="stop" id="exploreStopTop" title="Stop exploration: cancels Nav2, zero speed, motors disabled. Use the physical E-stop in an emergency.">STOP</button>
+    {% else %}
     <button class="stop" id="stopBtn" title="Software stop. Use the physical E-stop in an emergency.">STOP</button>
     {% endif %}
   </header>
@@ -23,6 +25,9 @@
       <div class="legend">
         <span><i class="sw sw-cart"></i>Cart</span>
         {% if read_only %}
+        <span><i class="sw sw-box"></i>A · where exploration started</span>
+        <label title="Obstacle cells the local costmap (6 x 6 m around the cart) remembers, lidar and camera together."><input type="checkbox" id="memToggle" checked><i class="sw sw-mem"></i>Remembered obstacles (near the cart)</label>
+        <label title="What the camera marked and the costmap still remembers (global costmap camera layer): things above the lidars, e.g. table tops. Cleared only when the camera sees through them."><input type="checkbox" id="camToggle" checked><i class="sw sw-cam"></i>Camera obstacles (remembered)<span id="camCount"></span></label>
         <span>Solid line · observed trail</span>
         <span>Dashed line · reported plan</span>
         {% else %}
@@ -39,6 +44,28 @@
       <div class="card task" id="taskCard"></div>
       {% endif %}
       <div class="toast" id="toast" hidden></div>
+
+      {% if read_only %}
+      <div class="card explore" id="exploreCard">
+        <h2>Exploration</h2>
+        <p class="explore-status" id="exploreStatus"><span class="badge" id="exploreBadge">—</span> <span id="exploreText">Loading…</span></p>
+        <dl class="kv" id="exploreKv"></dl>
+        <div class="explore-ready" id="exploreReady" hidden></div>
+        <p class="explore-msg muted" id="exploreMsg" hidden></p>
+        <div class="row">
+          <button class="btn primary" id="exploreStart">Start exploration</button>
+          <button class="btn danger" id="exploreStop">Stop</button>
+          <button class="btn ghost" id="exploreReset">Reset…</button>
+        </div>
+        <div class="confirm" id="exploreConfirm" hidden>
+          <p>Reset stops the cart and erases the map built so far (and both costmaps). The next Start begins from an empty map.</p>
+          <div class="row">
+            <button class="btn danger" id="exploreResetYes">Yes, stop and reset</button>
+            <button class="btn ghost" id="exploreResetNo">Cancel</button>
+          </div>
+        </div>
+      </div>
+      {% endif %}
 
       <div class="card">
         <h2>Cart</h2>

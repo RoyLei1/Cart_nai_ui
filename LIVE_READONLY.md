@@ -85,7 +85,7 @@ bash run_live.sh --map-topic /map --base-frame base_link --odom-topic /odometry/
 可追加 `--nav-status-topic /navigate_to_pose/_action/status`，显示最新目标的实际状态。
 实测轨迹和车头朝向来自 TF。界面不会从零速度推断“已到达”。
 实车监控页在前台约每 250 ms 刷新车位、速度、按钮和当前告警，约每秒刷新一次扫描图层、
-轨迹和历史告警。页面隐藏时暂停请求，回到前台立即获取最新遥测。网页的 LiDAR 图层在
+障碍记忆图层、轨迹和历史告警。页面隐藏时暂停状态轮询，回到前台立即获取最新遥测。网页的 LiDAR 图层在
 Jetson 上以 2 Hz 转换扫描点。雷达驱动和导航仍使用既有的原始话题和频率。
 栅格改变时才重新请求地图。默认 `/api/state` 保留完整数据，`?compact=1` 返回实时短状态。
 

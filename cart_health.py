@@ -102,7 +102,8 @@ def button_value(message, field, active_value):
 
 
 class CartHealth:
-    def __init__(self, node, config_path, drawn_scans=()):
+    def __init__(self, node, config_path, drawn_scans=(), shared_json_topic=None):
+        from rclpy.event_handler import SubscriptionEventCallbacks
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from rosidl_runtime_py.utilities import get_message
 
@@ -110,6 +111,9 @@ class CartHealth:
         self.drawn_scans = frozenset(drawn_scans)
         self.message_class = get_message
         self.qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        # Sensor badges use actual message arrival and publisher count. These
+        # status-only subscriptions do not need the default console callbacks.
+        self.sensor_events = SubscriptionEventCallbacks(use_default_callbacks=False)
         self.lock = threading.Lock()
         self.error = None
         try:
@@ -121,6 +125,10 @@ class CartHealth:
             name: {"label": label, **buttons.get(name, {})}
             for name, label in BUTTON_NAMES.items()
         }
+        self.shared_json_buttons = {
+            name: entry for name, entry in self.buttons.items()
+            if entry.get("topic") == shared_json_topic and entry.get("type") == "std_msgs/msg/String"
+        }
         self.sensors = sensors
         self.samples = {}
         self.states = {}
@@ -131,6 +139,11 @@ class CartHealth:
 
     def receive_scan(self, topic):
         self.samples[topic] = (time.monotonic(), None)
+
+    def receive_shared_json(self, data):
+        now = time.monotonic()
+        for name, entry in self.shared_json_buttons.items():
+            self.samples[name] = (now, button_value(data, entry.get("field", "data"), entry["active_value"]))
 
     def subscribe(self, key, entry, *, button=False):
         if key in self.subscriptions or key in self.subscription_errors:
@@ -149,7 +162,8 @@ class CartHealth:
 
         try:
             self.subscriptions[key] = self.node.create_subscription(
-                self.message_class(msg_type), entry["topic"], record, self.qos, raw=not button,
+                self.message_class(msg_type), entry["topic"], record, self.qos,
+                raw=not button, event_callbacks=None if button else self.sensor_events,
             )
         except (ImportError, AttributeError, RuntimeError, ValueError) as exc:
             self.subscription_errors[key] = f"Cannot subscribe to {msg_type}. {exc}"
@@ -167,7 +181,8 @@ class CartHealth:
                 button_rows.append({"button": name, "label": entry["label"], "status": "Not configured", "level": "unknown",
                                     "detail": "No verified ROS feedback topic configured"})
                 continue
-            self.subscribe(name, entry, button=True)
+            if name not in self.shared_json_buttons:
+                self.subscribe(name, entry, button=True)
             row = self.topic_state(name, entry, now)
             row["button"] = name
             if row["level"] == "ok":

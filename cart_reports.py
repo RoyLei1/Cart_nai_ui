@@ -1,6 +1,5 @@
 """Read-only diagnostics and reported reasons for motion restrictions."""
 
-import json
 from collections import OrderedDict
 
 RECENT_SECONDS = 5
@@ -53,16 +52,9 @@ class CartReports:
             self.record(self.events, (source, detail[:420]), source or "/rosout", detail,
                         "error" if message.level >= 40 else "warn", now)
 
-    def receive_drive(self, message, now):
-        try:
-            frame = json.loads(message.data)
-            state = frame["drive_state"]
-            if type(state) is not int or state not in (0, 1, 2, 3):
-                raise ValueError("invalid firmware state")
-        except (ValueError, TypeError, KeyError):
-            self.drive = None
-            return
-        self.drive = (state, now)
+    def receive_drive(self, frame, now):
+        state = frame.get("drive_state") if isinstance(frame, dict) else None
+        self.drive = (state, now) if type(state) is int and state in (0, 1, 2, 3) else None
 
     def snapshot(self, *, now, velocity, stopped, health, map_status, pose_status, odom_status, battery, nav,
                  include_recent=True):
@@ -94,6 +86,9 @@ class CartReports:
             drive = self.drive[0] if self.drive and now - self.drive[1] <= 2 else None
             if drive in (0, 2, 3):
                 reason = {0: "Drive disabled", 2: "E-stop latched", 3: "Emergency braking"}[drive]
+                if drive == 2:   # the button is out (checked above); the Arduino stays locked until it is re-enabled
+                    reason = "E-stop released, motors still locked"
+                    detail = "The controller unlocks on the next Start exploration (or an enable command)."
                 source = DRIVE_TOPIC
             elif motion != "Moving":
                 recent = max(self.safety.items(), key=lambda item: item[1][0], default=None)

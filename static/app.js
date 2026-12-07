@@ -27,7 +27,7 @@
 
   function readColors() {
     const cs = getComputedStyle(document.documentElement);
-    for (const k of ["text", "muted", "border", "accent", "map-free", "map-occ", "map-unk", "grid", "box", "spot", "moved", "bad", "panel"]) {
+    for (const k of ["text", "muted", "border", "accent", "map-free", "map-occ", "map-unk", "grid", "box", "spot", "moved", "mem", "cam", "bad", "panel"]) {
       colors[k] = cs.getPropertyValue("--" + k).trim();
     }
   }
@@ -201,6 +201,33 @@
       ctx.fillRect(a, b, c - a, d - b);
     }
 
+    // obstacles the local costmap remembers (/costmap_points; the ones without red lidar dots on them are the
+    // camera's memory), toggled in the legend
+    const memBox = $("memToggle");
+    if (live && S.memory && S.memory.length && (!memBox || memBox.checked)) {
+      ctx.fillStyle = colors.mem; ctx.globalAlpha = 0.5;
+      const d = Math.max(2, 0.05 * view.scale);
+      for (let k = 0; k + 1 < S.memory.length; k += 2) {
+        const [sx, sy] = w2s(S.memory[k], S.memory[k + 1]);
+        ctx.fillRect(sx - d / 2, sy - d / 2, d, d);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // obstacles the camera layer remembers (/api/camera_marks: the global costmap's camera_layer, e.g. table tops
+    // above the lidars), toggled in the legend
+    const camBox = $("camToggle");
+    if (live && cameraMarks.points.length && (!camBox || camBox.checked)) {
+      ctx.fillStyle = colors.cam; ctx.globalAlpha = 0.75;
+      const d = Math.max(2, (cameraMarks.cell || 0.05) * view.scale);
+      const P = cameraMarks.points;
+      for (let k = 0; k + 1 < P.length; k += 2) {
+        const [sx, sy] = w2s(P[k], P[k + 1]);
+        ctx.fillRect(sx - d / 2, sy - d / 2, d, d);
+      }
+      ctx.globalAlpha = 1;
+    }
+
     // live lidar points (map frame)
     if (live && S.scan && S.scan.length) {
       ctx.fillStyle = colors.bad; ctx.globalAlpha = 0.8;
@@ -210,6 +237,24 @@
         ctx.fillRect(sx - d / 2, sy - d / 2, d, d);
       }
       ctx.globalAlpha = 1;
+    }
+
+    // saved places (A = where exploration started), from maps/places.yaml via /api/explore/status
+    if (live && lastExplore?.places) {
+      for (const [name, pl] of Object.entries(lastExplore.places)) {
+        if (!Number.isFinite(pl?.x) || !Number.isFinite(pl?.y)) continue;
+        const [px, py] = w2s(pl.x, pl.y);
+        if (Number.isFinite(pl.yaw)) {
+          const [hx, hy] = w2s(pl.x + Math.cos(pl.yaw) * 0.6, pl.y + Math.sin(pl.yaw) * 0.6);
+          arrow(px, py, hx, hy, colors.box, 2);
+        }
+        ctx.fillStyle = colors.box;
+        ctx.beginPath(); ctx.arc(px, py, 11, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#fff"; ctx.font = "bold 13px system-ui, sans-serif";
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(name, px, py + 0.5);
+        ctx.textAlign = "start"; ctx.textBaseline = "alphabetic";
+      }
     }
 
     // current navigation goal
@@ -485,7 +530,8 @@
     $("healthError").hidden = !devices?.error;
     const format = (value, digits, unit) => Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : "—";
     const mapAge = Number.isFinite(S?.map_age_s) ? ` · mapping: map age ${Math.round(S.map_age_s)} s` : "";
-    const scanInfo = S?.scan?.length ? ` · ${S.scan.length / 2} lidar points` : "";
+    const scanInfo = (S?.scan?.length ? ` · ${S.scan.length / 2} lidar points` : "")
+      + (S?.memory?.length ? ` · ${S.memory.length / 2} remembered cells` : "");
     $("mapHint").textContent = S ? `${S.map_status}${mapAge} · ${S.pose_status}${scanInfo}` : "Telemetry connection lost";
     $("poseSource").textContent = S ? `${S.pose_status} · ${S.odom_status}` : "Telemetry connection lost";
     $("kvPos").textContent = pose ? `${pose.x.toFixed(2)}, ${pose.y.toFixed(2)} m` : "—";
@@ -510,7 +556,7 @@
       ? `${battery.min_cell_v.toFixed(3)}–${battery.max_cell_v.toFixed(3)} V` : "—";
     $("batteryHealth").textContent = [battery?.status, battery?.health].filter(Boolean).join(" · ") || "—";
     const poseChanged = (before, after) => before?.x !== after?.x || before?.y !== after?.y || before?.yaw !== after?.yaw;
-    const layersChanged = ["scan", "path", "trail"].some((key) =>
+    const layersChanged = ["scan", "path", "trail", "memory"].some((key) =>
       previous?.[key] !== S?.[key] && (previous?.[key]?.length || S?.[key]?.length));
     if (previous?.map_revision !== S?.map_revision || poseChanged(previous?.robot, pose)
         || poseChanged(previous?.goal, S?.goal) || layersChanged) scheduleDraw();
@@ -536,6 +582,7 @@
           reports: { ...previous.reports, ...state.reports },
           scan: state.scan_current ? previous.scan : [],
           path: state.path_current ? previous.path : [],
+          memory: state.memory_current ? previous.memory : [],
         };
       } else {
         S = state;
@@ -563,7 +610,133 @@
     }
   }
 
+  // ---------- exploration control (live mode) ----------
+  const EXPLORE_TONE = { idle: "", starting: "busy", exploring: "busy", stopped: "warn", error: "err" };
+  let exploreBusy = false;
+  function fmtDur(s) {
+    const m = Math.floor(s / 60), sec = Math.floor(s % 60);
+    return m ? `${m} min ${sec} s` : `${sec} s`;
+  }
+  function exploreMsg(text, tone) {
+    const el = $("exploreMsg");
+    el.hidden = !text; el.textContent = text || ""; el.className = "explore-msg " + (tone || "muted");
+  }
+  function renderExplore(E) {
+    if (live && JSON.stringify(lastExplore?.places) !== JSON.stringify(E.places)) scheduleDraw();
+    lastExplore = E;
+    const st = E.state || "idle";
+    $("exploreBadge").textContent = st.toUpperCase();
+    $("exploreBadge").className = "badge " + (EXPLORE_TONE[st] || "");
+    let text = { idle: "Idle", starting: "Starting…", exploring: "Exploring", stopped: "Stopped", error: "Error" }[st] || st;
+    if (E.reason && st !== "exploring") text += ": " + E.reason;
+    // explore.py stopped itself because the cart is stuck or every frontier left is blacklisted: say so loudly
+    const why = (st === "stopped" && E.reason) || "";
+    if (why.startsWith("stuck") || why.startsWith("all frontiers blacklisted")) {
+      $("exploreBadge").textContent = why.startsWith("stuck") ? "STUCK" : "BLACKLISTED";
+      $("exploreBadge").className = "badge err";
+    }
+    if (st === "exploring" && E.paused) {
+      $("exploreBadge").textContent = "PAUSED";
+      $("exploreBadge").className = "badge warn";
+      text = "Paused: " + (E.pause_reason || "someone close") + " · continues 3 s after the way is clear";
+    }
+    $("exploreText").textContent = text;
+    const rows = [];
+    if (st === "exploring" && Number.isFinite(E.elapsed_s)) rows.push(["Elapsed", fmtDur(E.elapsed_s) + (E.max_hours ? ` of ${Math.round(E.max_hours * 60)} min` : "")]);
+    if (E.goal && st === "exploring") rows.push(["Current goal", E.goal]);
+    if (E.last && st === "exploring") rows.push(["Last step", E.last]);
+    if (E.places?.A) rows.push(["Position A (start)", `${E.places.A.x.toFixed(2)}, ${E.places.A.y.toFixed(2)} m`]);
+    if (E.name) rows.push(["Map name", E.name]);
+    rows.push(["Cart driver", E.base_running ? "running" : "not running"]);
+    if (st === "exploring") rows.push(["Watchdog", E.guard_running ? "running" : "NOT running"]);
+    $("exploreKv").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    const running = st === "exploring" || st === "starting";
+    $("exploreStart").disabled = exploreBusy || running;
+    $("exploreReset").disabled = exploreBusy;
+  }
+  async function exploreCall(what) {
+    exploreBusy = true;
+    exploreMsg(what === "start" ? "Checking lidars, Nav2, map, E-stop…" : what === "reset" ? "Stopping and clearing the map…" : "Stopping…", "muted");
+    try {
+      const r = await fetch(`/api/explore/${what}`, { method: "POST" });
+      const j = await r.json().catch(() => ({ ok: false, message: r.statusText }));
+      exploreMsg(j.message, j.ok ? "ok" : "err");
+      if (j.status) renderExplore(j.status);
+    } catch (e) {
+      exploreMsg("No answer from the UI server: " + e.message, "err");
+    } finally {
+      exploreBusy = false;
+    }
+  }
+  async function pollExplore() {
+    try { if (!exploreBusy) renderExplore(await getJson("/api/explore/status")); }
+    catch (e) { $("exploreText").textContent = "No status (UI server?)"; }
+    finally { setTimeout(pollExplore, 1000); }
+  }
+  async function pollCheck() {
+    const st = lastExplore?.state || "idle";
+    try {
+      if (!exploreBusy && st !== "exploring" && st !== "starting") {
+        const c = await getJson("/api/explore/check");
+        const el = $("exploreReady");
+        el.hidden = false;
+        el.className = "explore-ready " + (c.ready ? "ok" : "warn");
+        el.innerHTML = c.ready ? "Ready to start." : "Not ready to start:<ul>" + c.problems.map((p) => `<li>${esc(p)}</li>`).join("") + "</ul>";
+      } else if (st === "exploring" || st === "starting") {
+        $("exploreReady").hidden = true;
+      }
+    } catch (e) { /* the status line shows connection problems */ }
+    finally { setTimeout(pollCheck, 15000); }
+  }
+  let lastExplore = null;
+  function initExplore() {
+    if (!$("exploreCard")) return;
+    $("exploreStart").onclick = () => exploreCall("start");
+    $("exploreStop").onclick = $("exploreStopTop").onclick = () => { $("exploreConfirm").hidden = true; exploreCall("stop"); };
+    $("exploreReset").onclick = () => { $("exploreConfirm").hidden = false; };
+    $("exploreResetNo").onclick = () => { $("exploreConfirm").hidden = true; };
+    $("exploreResetYes").onclick = () => { $("exploreConfirm").hidden = true; exploreCall("reset"); };
+    pollExplore();
+    pollCheck();
+  }
+
+  // camera-layer marks: polled on their own every 2 s (only while the overlay is on and the page is visible)
+  let cameraMarks = { points: [], cell: null }, cameraBusy = false;
+  async function pollCameraMarks() {
+    const box = $("camToggle");
+    if (!live || cameraBusy || document.hidden || (box && !box.checked)) return;
+    cameraBusy = true;
+    try {
+      const m = await getJson("/api/camera_marks");
+      const changed = m.points.length !== cameraMarks.points.length
+        || m.points.some((v, k) => v !== cameraMarks.points[k]);
+      cameraMarks = m;
+      const info = $("camCount");
+      if (info) info.textContent = m.points.length ? ` (${m.points.length / 2})` : "";
+      if (changed) scheduleDraw();
+    } catch (e) { /* the next poll tries again */ }
+    finally { cameraBusy = false; }
+  }
+
   async function init() {
+    initExplore();
+    const camBox = $("camToggle");
+    if (camBox) {
+      camBox.checked = localStorage.getItem("cartCamOverlay") !== "off";
+      camBox.onchange = () => {
+        localStorage.setItem("cartCamOverlay", camBox.checked ? "on" : "off");
+        if (camBox.checked) pollCameraMarks(); else scheduleDraw();
+      };
+      setInterval(pollCameraMarks, 2000);
+    }
+    const memBox = $("memToggle");
+    if (memBox) {
+      memBox.checked = localStorage.getItem("cartMemOverlay") !== "off";
+      memBox.onchange = () => {
+        localStorage.setItem("cartMemOverlay", memBox.checked ? "on" : "off");
+        if (live) scheduleDraw();
+      };
+    }
     readColors();
     new ResizeObserver(resize).observe(canvas);
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {

@@ -79,6 +79,15 @@ class LiveBackend:
         self.scan_points = []                 # flat [x0, y0, x1, y1, ...] in the map frame
         self.scan_stamp = None
         self.goal = None
+        self.memory = None                    # latest /costmap_points cloud (local costmap lethal cells)
+        self.memory_points = []               # flat [x0, y0, ...] in the map frame, refreshed at <= 2 Hz
+        self.memory_stamp = None
+        self.next_memory_read = 0
+        self.projected_memory = None          # message and transform used for the current overlay
+        self.camera_grid = None               # latest camera costmap layer (OccupancyGrid)
+        self.camera_marks = {"points": [], "cell": None, "stamp": None}
+        self.camera_grid_done = None          # the grid camera_marks was made from
+        self.camera_lock = threading.Lock()
 
         rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
         self.node = rclpy.create_node("cart_ui_monitor", enable_rosout=False, start_parameter_services=False)
@@ -101,17 +110,27 @@ class LiveBackend:
             self.node.create_subscription(
                 LaserScan, topic, lambda message, name=topic: self.receive_scan(name, message), scan_qos,
             )
+        if getattr(options, "memory_topic", ""):
+            from sensor_msgs.msg import PointCloud2
+            self.node.create_subscription(PointCloud2, options.memory_topic,
+                                          lambda message: setattr(self, "memory", message), 1)
+        if getattr(options, "camera_topic", ""):
+            # Nav2 publishes each costmap layer on its own (Jazzy): the camera layer is what the camera marked and
+            # still remembers (e.g. table tops above the lidars). Latched, ~1 Hz, map frame for the global costmap.
+            self.node.create_subscription(
+                OccupancyGrid, options.camera_topic, lambda message: setattr(self, "camera_grid", message),
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
         if options.goal_topic:
             self.node.create_subscription(PoseStamped, options.goal_topic, self.receive_goal, 10)
         if options.battery_topic:
             self.node.create_subscription(BatteryState, options.battery_topic, self.receive_battery, sensor_qos)
         self.device_health = CartHealth(
-            self.node, FilePath(__file__).with_name("cart_health.local.json"), scan_topics,
+            self.node, FilePath(__file__).with_name("cart_health.local.json"), scan_topics, DRIVE_TOPIC,
         )
+        self.node.create_subscription(String, DRIVE_TOPIC, self.receive_drive, sensor_qos)
         for message_type, topic, callback in (
             (DiagnosticArray, "/diagnostics", self.reports.receive_diagnostics),
             (Log, "/rosout", self.reports.receive_log),
-            (String, DRIVE_TOPIC, self.reports.receive_drive),
         ):
             self.node.create_subscription(
                 message_type, topic, lambda message, fn=callback: self.receive_report(fn, message), sensor_qos,
@@ -200,6 +219,92 @@ class LiveBackend:
         with self.lock:
             self.scan_points, self.scan_stamp = points, newest
 
+    def update_memory(self, cell=0.05, max_points=6000):
+        """Obstacles the local costmap remembers (/costmap_points from ros/costmap_points.py: every lethal cell,
+        camera and lidar layers), in the map frame. Read at most twice a second; read-only."""
+        message = self.memory
+        if message is None or time.monotonic() < self.next_memory_read:
+            return
+        self.next_memory_read = time.monotonic() + 0.5
+        try:
+            tf = self.buffer.lookup_transform(self.map_frame, message.header.frame_id.lstrip("/"), self.latest_time)
+        except self.transform_error:
+            return
+        tyaw = yaw_of(tf.transform.rotation)
+        if tyaw is None:
+            return
+        tx, ty = tf.transform.translation.x, tf.transform.translation.y
+        projection = (tx, ty, tyaw, cell, max_points)
+        previous = self.projected_memory
+        if previous and message is previous[0] and projection == previous[1]:
+            with self.lock:
+                self.memory_stamp = time.time()
+            return
+
+        import numpy as np
+        from sensor_msgs_py import point_cloud2
+
+        cloud = point_cloud2.read_points(message, field_names=("x", "y"), skip_nans=True)
+        # Match scalar promotion in NumPy 1.x and 2.x at voxel boundaries.
+        x, y = (values.astype((1.0 * values.dtype.type(0)).dtype, copy=False)
+                for values in (cloud["x"], cloud["y"]))
+        finite = np.isfinite(x) & np.isfinite(y)
+        x, y = x[finite], y[finite]
+        c, s = math.cos(tyaw), math.sin(tyaw)
+        mx, my = tx + c * x - s * y, ty + s * x + c * y
+        cells = np.rint(np.column_stack((mx, my)) / cell)
+        _, first = np.unique(cells, axis=0, return_index=True)
+        keep = np.sort(first)[:max_points]
+        points = np.round(np.column_stack((mx[keep], my[keep])), 3).ravel().tolist()
+        self.projected_memory = (message, projection)
+        with self.lock:
+            self.memory_points, self.memory_stamp = points, time.time()
+
+    def get_camera_marks(self, max_points=20000):
+        """Lethal cells of the camera costmap layer as flat [x0, y0, ...] in the map frame (cell centres), made at
+        most once per new grid. Read-only."""
+        with self.camera_lock:
+            message = self.camera_grid
+            if message is not None and message is not self.camera_grid_done:
+                self.camera_grid_done = message
+                points = self.camera_points(message, max_points)
+                if points is not None:
+                    self.camera_marks = {"points": points, "cell": message.info.resolution, "stamp": time.time()}
+            out = dict(self.camera_marks)
+        stamp = out.pop("stamp")
+        out["age_s"] = None if stamp is None else time.time() - stamp
+        if out["age_s"] is None or out["age_s"] > 10.0:   # layer not published any more: show nothing
+            out["points"] = []
+        return out
+
+    def camera_points(self, message, max_points):
+        import numpy as np
+        info = message.info
+        if not info.width or not info.height or len(message.data) != info.width * info.height:
+            return None
+        grid = np.asarray(message.data, dtype=np.int8).reshape(info.height, info.width)
+        ys, xs = np.nonzero(grid >= 100)
+        if len(xs) > max_points:
+            keep = np.linspace(0, len(xs) - 1, max_points).astype(int)
+            ys, xs = ys[keep], xs[keep]
+        res, origin = info.resolution, info.origin
+        oyaw = yaw_of(origin.orientation) or 0.0
+        lx, ly = (xs + 0.5) * res, (ys + 0.5) * res
+        x = origin.position.x + np.cos(oyaw) * lx - np.sin(oyaw) * ly
+        y = origin.position.y + np.sin(oyaw) * lx + np.cos(oyaw) * ly
+        frame = message.header.frame_id.lstrip("/")
+        if frame != self.map_frame:   # e.g. the local costmap's layer, in odom
+            try:
+                tf = self.buffer.lookup_transform(self.map_frame, frame, self.latest_time)
+            except self.transform_error:
+                return None
+            tyaw = yaw_of(tf.transform.rotation)
+            if tyaw is None:
+                return None
+            tx, ty = tf.transform.translation.x, tf.transform.translation.y
+            x, y = tx + math.cos(tyaw) * x - math.sin(tyaw) * y, ty + math.sin(tyaw) * x + math.cos(tyaw) * y
+        return np.round(np.column_stack([x, y]).ravel(), 3).tolist()
+
     def update_map(self):
         if self.pending_map is None or time.monotonic() < self.next_map_read:
             return
@@ -219,7 +324,9 @@ class LiveBackend:
                 or not math.isfinite(info.resolution) or info.resolution <= 0
                 or not math.isfinite(x) or not math.isfinite(y) or yaw is None):
             return
-        encoded = base64.b64encode(array("b", message.data).tobytes()).decode("ascii")
+        data = message.data
+        cells = data if isinstance(data, array) and data.typecode == "b" else array("b", data)
+        encoded = base64.b64encode(cells).decode("ascii")
         grid = {"frame_id": frame, "origin": [x, y, yaw], "width": info.width,
                 "height": info.height, "resolution": info.resolution, "data_b64": encoded}
         with self.lock:
@@ -303,6 +410,15 @@ class LiveBackend:
         with self.lock:
             callback(message, time.time())
 
+    def receive_drive(self, message):
+        try:
+            frame = json.loads(message.data)
+        except (TypeError, ValueError):
+            frame = None
+        self.device_health.receive_shared_json(frame)
+        with self.lock:
+            self.reports.receive_drive(frame, time.time())
+
     def refresh_sources(self):
         self.device_health.refresh()
         with self.lock:
@@ -328,6 +444,7 @@ class LiveBackend:
     def update(self):
         self.update_map()
         self.update_battery_file()
+        self.update_memory()
         try:
             transform = self.buffer.lookup_transform(self.map_frame, self.base_frame, self.latest_time)
         except self.transform_error:
@@ -372,6 +489,7 @@ class LiveBackend:
             scan_age = age_seconds(self.scan_stamp, now) if self.scan_stamp else None
             path_current = path_age is not None and path_age <= 5
             scan_current = scan_age is not None and scan_age <= 1
+            memory_current = bool(self.memory_stamp and now - self.memory_stamp <= 3.0)
             health = self.device_health.snapshot()
             pose_status = self.pose_status if robot or not self.pose else "TF stale"
             odom_status = self.odom_status if velocity or not self.odom else "Odometry stale"
@@ -398,9 +516,10 @@ class LiveBackend:
                 "goal": self.goal,
             }
             if compact:
-                state.update(path_current=path_current, scan_current=scan_current)
+                state.update(path_current=path_current, scan_current=scan_current, memory_current=memory_current)
             else:
                 state.update(trail=list(self.trail), boxes=[],
                              path=self.path[0] if path_current else [],
-                             scan=self.scan_points if scan_current else [])
+                             scan=self.scan_points if scan_current else [],
+                             memory=self.memory_points if memory_current else [])
             return state

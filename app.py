@@ -4,6 +4,8 @@ On the Jetson use --host 0.0.0.0 so phones/laptops on the same Wi-Fi can open it
 """
 import argparse
 import os
+import sys
+import threading
 from functools import wraps
 
 from flask import Flask, jsonify, render_template, request
@@ -35,6 +37,14 @@ def api_map():
 @app.get("/api/config")
 def api_config():
     return jsonify(backend.get_config())
+
+
+@app.get("/api/camera_marks")
+def api_camera_marks():
+    """Obstacles the camera layer remembers ({points: [x0, y0, ...], cell, age_s}), polled by the page every ~2 s
+    on its own so the fast /api/state stays small."""
+    get = getattr(backend, "get_camera_marks", None)
+    return jsonify(get() if get else {"points": [], "cell": None, "age_s": None})
 
 
 @app.get("/api/state")
@@ -109,6 +119,67 @@ def api_sim_clear():
     return jsonify(ok=True)
 
 
+# ---------- exploration control (real cart) ----------
+# Same code and pid/state files as Claude's chat commands (ros/explore_ctl.py), so both control one process.
+# These routes are the only ones that act on the real cart in live mode; the UI only listens on 127.0.0.1.
+# The repo's ros/ folder: next to this ui/ folder, or ~/Auto_Cart/ros for a deployed copy (CART_REPO overrides).
+_ROS = os.path.join(os.environ.get("CART_REPO") or (os.path.dirname(HERE) if os.path.isfile(
+    os.path.join(os.path.dirname(HERE), "ros", "explore_ctl.py")) else os.path.expanduser("~/Auto_Cart")), "ros")
+sys.path.insert(0, _ROS)
+_explore_busy = threading.Lock()
+
+
+def _ctl():
+    import explore_ctl
+    return explore_ctl
+
+
+def _explore_action(fn, *args):
+    if not _explore_busy.acquire(blocking=False):
+        return jsonify(ok=False, message="Another exploration command is still running."), 409
+    try:
+        ok, message = fn(*args)
+    except Exception as e:  # report instead of a bare 500, the operator must see why
+        ok, message = False, f"{type(e).__name__}: {e}"
+    finally:
+        _explore_busy.release()
+    return jsonify(ok=ok, message=message, status=_ctl().status()), (200 if ok else 409)
+
+
+@app.get("/api/explore/status")
+def api_explore_status():
+    return jsonify(_ctl().status())
+
+
+@app.get("/api/explore/check")
+def api_explore_check():
+    """The start checks only: nothing is started and nothing moves."""
+    ctl = _ctl()
+    ros = ctl.Ros()
+    try:
+        problems = ctl.checks(ros)
+    finally:
+        ros.close()
+    return jsonify(ready=not problems, problems=problems)
+
+
+@app.post("/api/explore/start")
+def api_explore_start():
+    return _explore_action(_ctl().start)
+
+
+@app.post("/api/explore/stop")
+def api_explore_stop():
+    # never refused because another command is busy: Stop must always get through
+    ok, message = _ctl().stop("stopped by user (UI)")
+    return jsonify(ok=ok, message=message, status=_ctl().status())
+
+
+@app.post("/api/explore/reset")
+def api_explore_reset():
+    return _explore_action(_ctl().reset)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--map", default=DEFAULT_MAP, help="map .yaml from map_saver / slam_toolbox")
@@ -126,6 +197,10 @@ def main():
     ap.add_argument("--path-topic", default="/plan", help="nav_msgs/Path in the map frame ('' to skip)")
     ap.add_argument("--scan-topics", default="/scan",
                     help="comma-separated sensor_msgs/LaserScan topics drawn as live points ('' to skip)")
+    ap.add_argument("--memory-topic", default="/costmap_points",
+                    help="sensor_msgs/PointCloud2 of remembered costmap obstacles ('' to skip)")
+    ap.add_argument("--camera-topic", default="/global_costmap/camera_layer",
+                    help="nav_msgs/OccupancyGrid of the camera costmap layer: what the camera marked ('' to skip)")
     ap.add_argument("--goal-topic", default="/goal_pose", help="geometry_msgs/PoseStamped goal ('' to skip)")
     ap.add_argument("--nav-status-topic", default="/navigate_to_pose/_action/status",
                     help="existing NavigateToPose status topic ('' to skip)")
