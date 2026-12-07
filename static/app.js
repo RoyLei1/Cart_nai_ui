@@ -17,6 +17,7 @@
   let pending = false;            // waiting for a proposal from the backend
   let taskKey = "", logSeq = -1;
   let drawPending = false;
+  let pollTimer, polling = false, nextFullPoll = 0;
   const colors = {};
 
   // ---------- helpers ----------
@@ -457,7 +458,7 @@
     }));
   }
 
-  function updateMonitor() {
+  function updateMonitor(previous) {
     const pose = S?.robot, velocity = S?.velocity, battery = S?.battery;
     const devices = S?.device_health;
     const reports = S?.reports;
@@ -467,13 +468,15 @@
     const alertRows = reports?.active.map((row) => ({
       ...row, status: row.status || (row.level === "error" ? "Error" : "Warning"),
     }));
-    const eventRows = reports?.recent.map((event) => ({
-      ...event,
-      topic: new Date(event.at * 1000).toLocaleTimeString(),
-      status: { error: "Error", warn: "Warning", info: "Info" }[event.level],
-    }));
     renderDeviceRows("activeAlerts", alertRows, S ? "No active alerts" : "Connection lost");
-    renderDeviceRows("recentEvents", eventRows, S ? "No events in the past five minutes" : "Connection lost");
+    if (!previous || !S || reports?.recent !== previous.reports?.recent) {
+      const eventRows = reports?.recent?.map((event) => ({
+        ...event,
+        topic: new Date(event.at * 1000).toLocaleTimeString(),
+        status: { error: "Error", warn: "Warning", info: "Info" }[event.level],
+      }));
+      renderDeviceRows("recentEvents", eventRows, S ? "No events in the past five minutes" : "Connection lost");
+    }
     renderDeviceRows("buttonHealth", devices?.buttons, S ? "No button telemetry" : "Connection lost");
     renderDeviceRows("sensorHealth", devices?.sensors, S ? "No sensor streams discovered" : "Connection lost");
     $("healthError").textContent = devices?.error || "";
@@ -504,7 +507,11 @@
     $("batteryCells").textContent = Number.isFinite(battery?.min_cell_v) && Number.isFinite(battery?.max_cell_v)
       ? `${battery.min_cell_v.toFixed(3)}–${battery.max_cell_v.toFixed(3)} V` : "—";
     $("batteryHealth").textContent = [battery?.status, battery?.health].filter(Boolean).join(" · ") || "—";
-    scheduleDraw();
+    const poseChanged = (before, after) => before?.x !== after?.x || before?.y !== after?.y || before?.yaw !== after?.yaw;
+    const layersChanged = ["scan", "path", "trail"].some((key) =>
+      previous?.[key] !== S?.[key] && (previous?.[key]?.length || S?.[key]?.length));
+    if (previous?.map_revision !== S?.map_revision || poseChanged(previous?.robot, pose)
+        || poseChanged(previous?.goal, S?.goal) || layersChanged) scheduleDraw();
   }
 
   async function getJson(path) {
@@ -514,14 +521,30 @@
   }
 
   async function poll() {
+    if (polling || (live && document.hidden)) return;
+    polling = true;
+    const previous = S;
     try {
-      S = await getJson("/api/state");
+      const full = !live || !previous || performance.now() >= nextFullPoll;
+      const state = await getJson(full ? "/api/state" : "/api/state?compact=1");
+      if (live && document.hidden) return;
+      if (!full && "scan_current" in state) {
+        S = {
+          ...previous, ...state,
+          reports: { ...previous.reports, ...state.reports },
+          scan: state.scan_current ? previous.scan : [],
+          path: state.path_current ? previous.path : [],
+        };
+      } else {
+        S = state;
+        nextFullPoll = performance.now() + 1000;
+      }
       if (live && S.map_revision !== (MAP?.revision ?? null)) {
         loadMap(S.map_revision === null ? null : await getJson("/api/map"));
       }
       setConn(true);
       if (live) {
-        updateMonitor();
+        updateMonitor(previous);
       } else {
         renderTask(false);
         updateLive();
@@ -530,10 +553,11 @@
       setConn(false);
       if (live) {
         S = null;
-        updateMonitor();
+        updateMonitor(previous);
       }
     } finally {
-      setTimeout(poll, live ? 250 : 150);
+      polling = false;
+      if (!live || !document.hidden) pollTimer = setTimeout(poll, live ? 250 : 150);
     }
   }
 
@@ -549,6 +573,11 @@
       canvas.classList.add("locked");
       CFG = await getJson("/api/config");
       resize();
+      document.addEventListener("visibilitychange", () => {
+        clearTimeout(pollTimer);
+        nextFullPoll = 0;
+        if (!document.hidden) poll();
+      });
     } else {
       renderTask(true);
       const [grid, config] = await Promise.all([getJson("/api/map"), getJson("/api/config")]);

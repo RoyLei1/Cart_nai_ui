@@ -75,6 +75,7 @@ class LiveBackend:
         self.trail = deque(maxlen=160)
         self.map_received = None              # wall time of the last /map message
         self.scans = {}                       # topic -> latest LaserScan
+        self.projected_scans = {}             # topic -> (LaserScan, range cap, point cap, projected points)
         self.scan_points = []                 # flat [x0, y0, x1, y1, ...] in the map frame
         self.scan_stamp = None
         self.goal = None
@@ -95,9 +96,10 @@ class LiveBackend:
             self.node.create_subscription(GoalStatusArray, options.nav_status_topic,
                                           self.receive_nav_status, status_qos)
         scan_topics = dict.fromkeys(t.strip() for t in (options.scan_topics or "").split(",") if t.strip())
+        scan_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         for topic in scan_topics:
             self.node.create_subscription(
-                LaserScan, topic, lambda message, name=topic: self.receive_scan(name, message), sensor_qos,
+                LaserScan, topic, lambda message, name=topic: self.receive_scan(name, message), scan_qos,
             )
         if options.goal_topic:
             self.node.create_subscription(PoseStamped, options.goal_topic, self.receive_goal, 10)
@@ -116,6 +118,8 @@ class LiveBackend:
             )
         self.node.create_timer(1.0, self.refresh_sources)
         self.node.create_timer(0.2, self.update)
+        if scan_topics:
+            self.node.create_timer(0.5, self.update_scans)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
 
@@ -154,12 +158,19 @@ class LiveBackend:
         self.device_health.receive_scan(topic)
 
     def update_scans(self, max_range=12.0, per_scan=360):
-        """Latest scan of each topic, transformed into the map frame (read-only, ~5 Hz)."""
+        """Refresh the display overlay at 2 Hz and reuse projected scans until they expire."""
         points, now, newest = [], time.time(), None
-        for message in list(self.scans.values()):
+        projected = {}
+        for topic, message in self.scans.items():
             stamp = stamp_seconds(message.header.stamp)
             age = age_seconds(stamp, now)
             if age is None or age > 1.0:
+                continue
+            saved = self.projected_scans.get(topic)
+            if saved and saved[0] is message and saved[1:3] == (max_range, per_scan):
+                projected[topic] = saved
+                points.extend(saved[3])
+                newest = stamp if newest is None else max(newest, stamp)
                 continue
             try:
                 tf = self.buffer.lookup_transform(self.map_frame, message.header.frame_id.lstrip("/"),
@@ -173,15 +184,19 @@ class LiveBackend:
             c, s = math.cos(tyaw), math.sin(tyaw)
             step = max(1, math.ceil(len(message.ranges) / per_scan))
             lo, hi = max(message.range_min, 0.02), min(message.range_max or max_range, max_range)
+            scan_points = []
             for k in range(0, len(message.ranges), step):
                 r = message.ranges[k]
                 if not math.isfinite(r) or r < lo or r > hi:
                     continue
                 a = message.angle_min + k * message.angle_increment
                 lx, ly = r * math.cos(a), r * math.sin(a)
-                points.append(round(tx + c * lx - s * ly, 3))
-                points.append(round(ty + s * lx + c * ly, 3))
+                scan_points.append(round(tx + c * lx - s * ly, 3))
+                scan_points.append(round(ty + s * lx + c * ly, 3))
+            points.extend(scan_points)
+            projected[topic] = (message, max_range, per_scan, scan_points)
             newest = stamp if newest is None else max(newest, stamp)
+        self.projected_scans = projected
         with self.lock:
             self.scan_points, self.scan_stamp = points, newest
 
@@ -195,6 +210,7 @@ class LiveBackend:
             with self.lock:
                 self.grid = None
                 self.map_status = f"Map frame {frame or '(empty)'} differs from {self.map_frame}"
+            self.projected_scans.clear()
             return
         info = message.info
         yaw = yaw_of(info.origin.orientation)
@@ -312,7 +328,6 @@ class LiveBackend:
     def update(self):
         self.update_map()
         self.update_battery_file()
-        self.update_scans()
         try:
             transform = self.buffer.lookup_transform(self.map_frame, self.base_frame, self.latest_time)
         except self.transform_error:
@@ -341,7 +356,7 @@ class LiveBackend:
     def get_config(self):
         return geometry.robot_config()
 
-    def get_state(self):
+    def get_state(self, *, compact=False):
         with self.lock:
             now = time.time()
             pose_age = age_seconds(self.pose["stamp"], now) if self.pose else None
@@ -355,6 +370,8 @@ class LiveBackend:
                            "stale": battery_age is None or battery_age > 8}
             path_age = age_seconds(self.path[1], now) if self.path else None
             scan_age = age_seconds(self.scan_stamp, now) if self.scan_stamp else None
+            path_current = path_age is not None and path_age <= 5
+            scan_current = scan_age is not None and scan_age <= 1
             health = self.device_health.snapshot()
             pose_status = self.pose_status if robot or not self.pose else "TF stale"
             odom_status = self.odom_status if velocity or not self.odom else "Odometry stale"
@@ -365,8 +382,9 @@ class LiveBackend:
             reports = self.reports.snapshot(
                 now=now, velocity=velocity, stopped=stopped, health=health, map_status=self.map_status,
                 pose_status=pose_status, odom_status=odom_status, battery=battery, nav=self.nav_status,
+                include_recent=not compact,
             )
-            return {
+            state = {
                 "state": "MONITOR", "label": "Live · read-only",
                 "map_revision": self.map_revision if self.grid is not None else None,
                 "map_status": self.map_status,
@@ -376,9 +394,13 @@ class LiveBackend:
                 "device_health": health,
                 "reports": reports,
                 "nav_status": self.nav_status,
-                "trail": list(self.trail), "boxes": [],
-                "path": self.path[0] if path_age is not None and path_age <= 5 else [],
                 "map_age_s": None if self.map_received is None else now - self.map_received,
-                "scan": self.scan_points if scan_age is not None and scan_age <= 1.0 else [],
                 "goal": self.goal,
             }
+            if compact:
+                state.update(path_current=path_current, scan_current=scan_current)
+            else:
+                state.update(trail=list(self.trail), boxes=[],
+                             path=self.path[0] if path_current else [],
+                             scan=self.scan_points if scan_current else [])
+            return state

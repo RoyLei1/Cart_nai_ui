@@ -64,7 +64,8 @@ class CartReports:
             return
         self.drive = (state, now)
 
-    def snapshot(self, *, now, velocity, stopped, health, map_status, pose_status, odom_status, battery, nav):
+    def snapshot(self, *, now, velocity, stopped, health, map_status, pose_status, odom_status, battery, nav,
+                 include_recent=True):
         active = [item for item in reversed(self.diagnostics.values()) if now - item["at"] <= 10]
         for rows in (health["buttons"], health["sensors"]):
             active.extend(row for row in rows if row["level"] == "error" or row["status"] == "Not configured")
@@ -110,11 +111,13 @@ class CartReports:
             elif stopped:
                 detail = "Wheel odometry is near zero. No controller reported a cause."
 
-        return {
+        report = {
             "stop": {"motion": motion, "reason": reason, "source": source, "detail": detail},
             "active": active,
-            "recent": [event for event in reversed(self.events.values()) if now - event["at"] <= 300],
         }
+        if include_recent:
+            report["recent"] = [event for event in reversed(self.events.values()) if now - event["at"] <= 300]
+        return report
 
 
 def nearly_still(velocity):

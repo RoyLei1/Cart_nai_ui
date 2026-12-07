@@ -39,6 +39,8 @@ def api_config():
 
 @app.get("/api/state")
 def api_state():
+    if app.config.get("READ_ONLY", False) and request.args.get("compact") == "1":
+        return jsonify(backend.get_state(compact=True))
     return jsonify(backend.get_state())
 
 
