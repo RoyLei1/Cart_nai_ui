@@ -478,7 +478,8 @@
       renderDeviceRows("recentEvents", eventRows, S ? "No events in the past five minutes" : "Connection lost");
     }
     renderDeviceRows("buttonHealth", devices?.buttons, S ? "No button telemetry" : "Connection lost");
-    renderDeviceRows("sensorHealth", devices?.sensors, S ? "No sensor streams discovered" : "Connection lost");
+    const sensorRows = devices?.sensors?.filter((row) => row.topic !== "/slam_toolbox/scan_visualization");
+    renderDeviceRows("sensorHealth", sensorRows, S ? "No sensor streams discovered" : "Connection lost");
     $("healthError").textContent = devices?.error || "";
     $("healthError").hidden = !devices?.error;
     const format = (value, digits, unit) => Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : "—";
