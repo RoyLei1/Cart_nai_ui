@@ -240,8 +240,10 @@
     }
 
     // saved places (A = where exploration started), from maps/places.yaml via /api/explore/status
-    if (live && lastExplore?.places) {
-      for (const [name, pl] of Object.entries(lastExplore.places)) {
+    if (live && (lastExplore?.places || lastAB?.B)) {
+      const places = { ...(lastExplore?.places || {}) };
+      if (lastAB?.B) places.B = lastAB.B;   // B from maps/places.yaml via /api/ab/status
+      for (const [name, pl] of Object.entries(places)) {
         if (!Number.isFinite(pl?.x) || !Number.isFinite(pl?.y)) continue;
         const [px, py] = w2s(pl.x, pl.y);
         if (Number.isFinite(pl.yaw)) {
@@ -586,7 +588,7 @@
         };
       } else {
         S = state;
-        nextFullPoll = performance.now() + 1000;
+        nextFullPoll = performance.now() + 2500;
       }
       if (live && S.map_revision !== (MAP?.revision ?? null)) {
         loadMap(S.map_revision === null ? null : await getJson("/api/map"));
@@ -606,7 +608,7 @@
       }
     } finally {
       polling = false;
-      if (!live || !document.hidden) pollTimer = setTimeout(poll, live ? 250 : 150);
+      if (!live || !document.hidden) pollTimer = setTimeout(poll, live ? 600 : 150);
     }
   }
 
@@ -671,7 +673,7 @@
   async function pollExplore() {
     try { if (!exploreBusy) renderExplore(await getJson("/api/explore/status")); }
     catch (e) { $("exploreText").textContent = "No status (UI server?)"; }
-    finally { setTimeout(pollExplore, 1000); }
+    finally { setTimeout(pollExplore, 2000); }
   }
   async function pollCheck() {
     const st = lastExplore?.state || "idle";
@@ -689,7 +691,23 @@
     finally { setTimeout(pollCheck, 15000); }
   }
   let lastExplore = null;
+  function initCartEnable() {
+    const b = $("cartEnable");
+    if (!b) return;
+    b.onclick = async () => {
+      const m = $("cartEnableMsg");
+      b.disabled = true; m.hidden = false; m.className = "explore-msg muted"; m.textContent = "Re-enabling…";
+      try {
+        const r = await fetch("/api/cart/enable", { method: "POST" });
+        const j = await r.json().catch(() => ({ ok: false, message: r.statusText }));
+        m.className = "explore-msg " + (j.ok ? "ok" : "err"); m.textContent = j.message;
+      } catch (e) {
+        m.className = "explore-msg err"; m.textContent = "No answer from the UI server: " + e.message;
+      } finally { b.disabled = false; }
+    };
+  }
   function initExplore() {
+    initCartEnable();
     if (!$("exploreCard")) return;
     $("exploreStart").onclick = () => exploreCall("start");
     $("exploreStop").onclick = $("exploreStopTop").onclick = () => { $("exploreConfirm").hidden = true; exploreCall("stop"); };
@@ -698,6 +716,64 @@
     $("exploreResetYes").onclick = () => { $("exploreConfirm").hidden = true; exploreCall("reset"); };
     pollExplore();
     pollCheck();
+  }
+
+  // ---------- A to B (live mode): ros/goto_ab.py ----------
+  let lastAB = null, abBusy = false;
+  const AB_TONE = { idle: "", driving: "busy", arrived: "ok", failed: "err", refused: "warn", "not running": "warn" };
+  function abMsg(text, tone) {
+    const el = $("abMsg");
+    el.hidden = !text; el.textContent = text || ""; el.className = "explore-msg " + (tone || "muted");
+  }
+  function renderAB(B) {
+    const hadB = JSON.stringify(lastAB?.B), hadA = JSON.stringify(lastAB?.A);
+    lastAB = B;
+    const st = B.state || "idle";
+    $("abBadge").textContent = st === "driving" ? `TO ${B.target}` : st.toUpperCase();
+    $("abBadge").className = "badge " + (AB_TONE[st] || "");
+    $("abText").textContent = B.message || "";
+    const xy = (p) => `${p.x.toFixed(2)}, ${p.y.toFixed(2)} m`;
+    const rows = [];
+    rows.push(["A" + (B.A_source === "exploration start" ? " (exploration start)" : ""), B.A ? xy(B.A) : "not recorded yet"]);
+    rows.push(["B", B.B ? xy(B.B) : "not recorded yet"]);
+    if (B.can_go_b && B.B) rows.push(["Go to B", B.can_go_b]);
+    $("abKv").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    const driving = st === "driving", exploring = ["starting", "exploring", "paused"].includes(B.exploration);
+    $("abRecordB").disabled = abBusy || driving || exploring;
+    $("abGoB").disabled = abBusy || !!B.can_go_b;
+    $("abGoA").disabled = abBusy || !!B.can_go_a;
+    $("abCancel").disabled = abBusy || !driving;
+    $("abGoB").title = B.can_go_b || "Drive to B.";
+    $("abGoA").title = B.can_go_a || "Drive to A. Same as pressing either button on the cart.";
+    if (JSON.stringify(B.B) !== hadB || JSON.stringify(B.A) !== hadA) scheduleDraw();
+  }
+  async function abCall(cmd) {
+    abBusy = true;
+    abMsg({ record_b: "Recording B…", go_a: "Sending the cart to A…", go_b: "Sending the cart to B…", cancel: "Cancelling…" }[cmd], "muted");
+    try {
+      const r = await fetch(`/api/ab/${cmd}`, { method: "POST" });
+      const j = await r.json().catch(() => ({ ok: false, message: r.statusText }));
+      abMsg(j.message, j.ok ? "ok" : "err");
+      abBusy = false;
+      if (j.status) renderAB(j.status);
+    } catch (e) {
+      abMsg("No answer from the UI server: " + e.message, "err");
+    } finally {
+      abBusy = false;
+    }
+  }
+  async function pollAB() {
+    try { if (!abBusy) renderAB(await getJson("/api/ab/status")); }
+    catch (e) { $("abText").textContent = "No status (UI server?)"; }
+    finally { setTimeout(pollAB, 2000); }
+  }
+  function initAB() {
+    if (!$("abCard")) return;
+    $("abRecordB").onclick = () => abCall("record_b");
+    $("abGoB").onclick = () => abCall("go_b");
+    $("abGoA").onclick = () => abCall("go_a");
+    $("abCancel").onclick = () => abCall("cancel");
+    pollAB();
   }
 
   // camera-layer marks: polled on their own every 2 s (only while the overlay is on and the page is visible)
@@ -720,6 +796,7 @@
 
   async function init() {
     initExplore();
+    initAB();
     const camBox = $("camToggle");
     if (camBox) {
       camBox.checked = localStorage.getItem("cartCamOverlay") !== "off";

@@ -205,3 +205,4 @@ body[data-mode="live"] { --panel-width: 400px; }
   .panel { overflow: visible; }
   .legend { display: none; }
 }
+.small { font-size: 13px; margin: 10px 0 0; }

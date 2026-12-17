@@ -180,6 +180,44 @@ def api_explore_reset():
     return _explore_action(_ctl().reset)
 
 
+@app.post("/api/cart/enable")
+def api_cart_enable():
+    """Re-enable after the E-stop or STOP (explore_ctl.reenable): nothing moves, later commands get through."""
+    if not app.config["READ_ONLY"]:
+        return jsonify(ok=False, message="Live mode only."), 409
+    return _explore_action(_ctl().reenable)
+
+
+# ---------- A to B (real cart, after exploration): ros/goto_ab.py ----------
+# Record B = the cart's pose now; Go to A / Go to B / Cancel. Either button on the cart also sends it to A.
+# The node refuses while exploration runs. The top STOP (explore stop) cancels a trip too (it cancels navigate_to_pose).
+
+def _ab():
+    import goto_ab
+    return goto_ab
+
+
+@app.get("/api/ab/status")
+def api_ab_status():
+    if app.config["READ_ONLY"]:
+        _ab().ensure_node()   # keeps the cart buttons working while the UI runs
+    return jsonify(_ab().ui_status())
+
+
+@app.post("/api/ab/<cmd>")
+def api_ab_command(cmd):
+    if not app.config["READ_ONLY"]:
+        return jsonify(ok=False, message="A to B drives the real cart: live mode only."), 409
+    ros = _ctl().Ros()
+    try:
+        ok, message = _ab().ui_command(cmd, ros)
+    except Exception as e:  # report instead of a bare 500
+        ok, message = False, f"{type(e).__name__}: {e}"
+    finally:
+        ros.close()
+    return jsonify(ok=ok, message=message, status=_ab().ui_status()), (200 if ok else 409)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--map", default=DEFAULT_MAP, help="map .yaml from map_saver / slam_toolbox")
@@ -215,6 +253,10 @@ def main():
         from live_backend import LiveBackend
 
         backend = LiveBackend(args)
+        try:
+            _ab().ensure_node()   # the cart buttons (go to A) work from the moment the UI runs
+        except Exception as e:
+            print(f"A/B node not started: {e}")
     else:
         grid = geo.load_map_yaml(args.map)
         if args.speck_cells > 0:

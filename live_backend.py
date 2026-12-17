@@ -137,9 +137,9 @@ class LiveBackend:
                 message_type, topic, lambda message, fn=callback: self.receive_report(fn, message), sensor_qos,
             )
         self.node.create_timer(1.0, self.refresh_sources)
-        self.node.create_timer(0.2, self.update)
+        self.node.create_timer(0.5, self.update)
         if scan_topics:
-            self.node.create_timer(0.5, self.update_scans)
+            self.node.create_timer(1.0, self.update_scans)
         # This executor belongs only to the dashboard monitor. Older Jazzy
         # installations and the explicit rollback switch use the stock executor.
         executor_factory = SingleThreadedExecutor
@@ -237,7 +237,7 @@ class LiveBackend:
         message = self.memory
         if message is None or time.monotonic() < self.next_memory_read:
             return
-        self.next_memory_read = time.monotonic() + 0.5
+        self.next_memory_read = time.monotonic() + 1.0
         try:
             tf = self.buffer.lookup_transform(self.map_frame, message.header.frame_id.lstrip("/"), self.latest_time)
         except self.transform_error:

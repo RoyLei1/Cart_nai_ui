@@ -25,7 +25,7 @@
       <div class="legend">
         <span><i class="sw sw-cart"></i>Cart</span>
         {% if read_only %}
-        <span><i class="sw sw-box"></i>A · where exploration started</span>
+        <span><i class="sw sw-box"></i>A · where exploration started · B · recorded point</span>
         <label title="Obstacle cells the local costmap (6 x 6 m around the cart) remembers, lidar and camera together."><input type="checkbox" id="memToggle" checked><i class="sw sw-mem"></i>Remembered obstacles (near the cart)</label>
         <label title="What the camera marked and the costmap still remembers (global costmap camera layer): things above the lidars, e.g. table tops. Cleared only when the camera sees through them."><input type="checkbox" id="camToggle" checked><i class="sw sw-cam"></i>Camera obstacles (remembered)<span id="camCount"></span></label>
         <span>Solid line · observed trail</span>
@@ -65,6 +65,22 @@
           </div>
         </div>
       </div>
+
+      <div class="card explore" id="abCard">
+        <h2>A to B</h2>
+        <p class="explore-status"><span class="badge" id="abBadge">—</span> <span id="abText">Loading…</span></p>
+        <dl class="kv" id="abKv"></dl>
+        <p class="explore-msg muted" id="abMsg" hidden></p>
+        <div class="row">
+          <button class="btn" id="abRecordB" title="Save where the cart is right now (position and heading) as B.">Record B here</button>
+          <button class="btn primary" id="abGoB">Go to B</button>
+        </div>
+        <div class="row">
+          <button class="btn ghost" id="abGoA" title="Same as pressing either button on the cart.">Go to A</button>
+          <button class="btn danger" id="abCancel" title="Stops the trip. Use the physical E-stop in an emergency.">Cancel trip</button>
+        </div>
+        <p class="muted small">Either button on the cart sends it to A. Not while exploring.</p>
+      </div>
       {% endif %}
 
       <div class="card">
@@ -75,7 +91,11 @@
           <dt>Speed</dt><dd id="kvSpeed">—</dd>
           {% if read_only %}<dt>Latest navigation goal</dt><dd id="navStatus">—</dd>{% endif %}
         </dl>
-        {% if read_only %}<p class="muted" id="poseSource">Waiting for ROS data</p>{% endif %}
+        {% if read_only %}<p class="muted" id="poseSource">Waiting for ROS data</p>
+        <div class="row">
+          <button class="btn" id="cartEnable" title="After the E-stop (released) or STOP: unlock the motors again so Go to A / B work. Nothing moves by itself.">Re-enable after E-stop / STOP</button>
+        </div>
+        <p class="explore-msg muted" id="cartEnableMsg" hidden></p>{% endif %}
       </div>
 
       {% if read_only %}
