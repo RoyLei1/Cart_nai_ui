@@ -1,68 +1,45 @@
-# Cart Navigation UI (draft)
+# Cart Navigation UI
 
-A Flask web UI where an operator picks a destination on the map. The parking-decision
-logic then turns that point into a spot where the whole cart fits.
-The default backend is a **simulated cart** (`mock_backend.py`), so the UI can be built and
-tested on a laptop without the robot. The ROS backend offers a read-only view of the real cart.
+## 1. Start the live dashboard on the Jetson
 
-## Run
+Run the live dashboard from `~/Auto_Cart/ui` with the commissioned cart stack. It loads the ROS configuration and control code from the neighboring `ros/` directory.
+
+For a fresh installation, set up the Python environment once.
+
 ```bash
-python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
-./venv/bin/python app.py            # open http://127.0.0.1:8080
+source /opt/ros/jazzy/setup.bash &&
+  cd "$HOME/Auto_Cart/ui" &&
+  python3 -m venv --system-site-packages .venv &&
+  .venv/bin/python -m pip install -r requirements.txt
 ```
-Options:
-- `--map path/to/map.yaml` sets the map (default: `maps/workshop_a2m12.yaml`, a slam_toolbox map of the workshop).
-- `--speck-cells 6` clears isolated obstacle specks of up to 6 cells (0 keeps them all; see below).
-- `--host 0.0.0.0` lets phones and laptops on the same Wi-Fi open the page (use this on the Jetson).
 
-## What the operator sees
-1. **Choose a destination.** Tap the map. To also choose which way the cart faces, drag before releasing.
-2. **Confirm.** The backend checks the full cart footprint (1.52 × 0.76 m plus 5 cm padding)
-   at that point and answers one of three ways:
-   - *Spot is clear* (green): the cart fits at the chosen point.
-   - *Spot adjusted* (orange): the nearest spot within 1.5 m that fits and that the cart can reach.
-   - *No spot available* (red): nothing within 1.5 m.
+With the cart stack running, start the dashboard.
 
-   The dashed circle is the area the cart sweeps when it turns in place (radius 0.874 m).
-3. **Go.** The cart drives the path, fixes its heading, and holds still for 1 s. It then
-   reports **Parked**, or **Parked with offset** when it stopped instead of making many small corrections.
-4. **Parking spot occupied.** If a temporary obstacle sits in the spot when the cart gets close,
-   the cart stops and waits 8 s. If the spot is still blocked, the state becomes **Blocked**
-   and the operator can press **Find another spot**.
-5. **STOP** always zeroes velocity. It is a software stop and does not replace the physical E-stop.
+```bash
+cd "$HOME/Auto_Cart" && bash ui/run_live.sh
+```
 
-The simulation tools at the bottom of the panel drop a box into the parking spot, so you can
-test step 4.
+Open `http://127.0.0.1:18080` on the Jetson. For access from a Mac, run this on the Mac with the assigned username and current Jetson IP, then open the same address.
 
-## Files
-| File | What it does |
-|---|---|
-| `app.py` | Flask routes: `/api/map`, `/api/config`, `/api/state`, `/api/propose`, `/api/confirm`, `/api/cancel`, `/api/stop` |
-| `geometry.py` | Map loading, footprint collision check, planner, **parking-spot selection** (`propose_parking`) |
-| `mock_backend.py` | Simulated cart: state machine, driving, settling, blocked-spot handling |
-| `live_backend.py`, `run_live.sh` | Read-only ROS map, pose, odometry, scans, navigation goal, and battery |
-| `cart_health.py` | Physical button feedback and individual sensor stream status |
-| `ble_battery_read.py`, `battery_telemetry.py` | Beken status-only BLE reader and battery sample receiver |
-| `templates/index.html`, `static/` | The page (canvas map + side panel), polling `/api/state` about every 150 ms |
+```bash
+JETSON_USER='your-jetson-username'
+JETSON_IP='your-jetson-ip'
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:18080:127.0.0.1:18080 "$JETSON_USER@$JETSON_IP"
+```
 
-## Moving to the real cart
-The read-only ROS monitor is available through `bash run_live.sh`. See
-[LIVE_READONLY.md](LIVE_READONLY.md) for deployment, sensor and button configuration, and battery integration.
-The following is the design for a future, separately commissioned control mode:
+## 2. Verify the dashboard
 
-| Method | ROS side |
-|---|---|
-| `get_map()` | `/map` (or the Nav2 global costmap) |
-| `get_state()` | TF `map → base_link`, `/odom`, feedback from the parking node |
-| `propose()` | parking node service: the same `propose_parking()` running on the costmap |
-| `confirm()` | parking node action, which uses Nav2 `NavigateToPose` underneath |
-| `cancel()` / `stop()` | cancel the action / publish zero `/cmd_vel` |
+1. Check the current map, cart position, heading, speed, and sensor and button feedback. Button mappings come from the site's `cart_health.local.json`.
+2. **Start exploration**, **Go to A**, and **Go to B** can move the cart. Use these controls only with an authorized operator. Use the physical E-stop in an emergency and verify the cart stops.
+3. For live battery readings, run the battery data source separately. Start the dashboard with `bash ui/run_live.sh --battery-file "$HOME/cart-battery.json"` from `~/Auto_Cart`, or with `--battery-topic` and the site's actual ROS battery topic. Check that the readings update. Run the BLE examples from `~/Auto_Cart/ui`. [BLE setup](LIVE_READONLY.md#3-自动电池遥测)
 
-On the real cart, Nav2 handles the driving. Its tolerances, deadband and settle timing are tuned
-on the robot (`StoppedGoalChecker` with `stateful: true`, the velocity smoother's `deadband_velocity`).
+## 3. Run the laptop simulator
 
-## Note about the map
-The `workshop_a2m12` map has 835 separate obstacle blobs, and 473 of them are only 1–2 pixels.
-Inflated by the cart's size, these specks block most of the floor. Nav2's static layer has the
-same problem, so clean the map before navigating (for example with `--speck-cells`, or by
-editing the `.pgm`).
+From the root of this repository, run the simulation and open `http://127.0.0.1:8080`.
+
+```bash
+python3 -m venv .venv &&
+  .venv/bin/python -m pip install -r requirements.txt &&
+  .venv/bin/python app.py --mode sim
+```
