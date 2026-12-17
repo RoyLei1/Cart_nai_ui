@@ -3,7 +3,7 @@
   const $ = (id) => document.getElementById(id);
   const canvas = $("map");
   const ctx = canvas.getContext("2d");
-  const ACTIVE = new Set(["NAVIGATING", "WAITING_OBSTACLE", "SETTLING"]);
+  const live = document.body.dataset.mode === "live";
   const TONE = {
     IDLE: "", PROPOSED: "tone-busy", NAVIGATING: "tone-busy", WAITING_OBSTACLE: "tone-warn",
     SETTLING: "tone-busy", PARKED: "tone-ok", ACCEPTED_WITH_ERROR: "tone-warn", BLOCKED: "tone-err",
@@ -16,6 +16,8 @@
   let drag = null;                // {sx, sy, cx, cy} while choosing a destination
   let pending = false;            // waiting for a proposal from the backend
   let taskKey = "", logSeq = -1;
+  let drawPending = false;
+  let pollTimer, polling = false, nextFullPoll = 0;
   const colors = {};
 
   // ---------- helpers ----------
@@ -25,7 +27,7 @@
 
   function readColors() {
     const cs = getComputedStyle(document.documentElement);
-    for (const k of ["text", "muted", "border", "accent", "map-free", "map-occ", "map-unk", "grid", "box", "spot", "moved", "bad", "panel"]) {
+    for (const k of ["text", "muted", "border", "accent", "map-free", "map-occ", "map-unk", "grid", "box", "spot", "moved", "mem", "cam", "bad", "panel"]) {
       colors[k] = cs.getPropertyValue("--" + k).trim();
     }
   }
@@ -35,6 +37,7 @@
   }
 
   async function post(path, body) {
+    if (live) throw new Error("Live telemetry is read-only.");
     const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.statusText);
@@ -68,14 +71,36 @@
   }
 
   function knownBounds() {
-    const { width: w, height: h, resolution: r, origin } = MAP;
+    const { width: w, height: h, resolution: r } = MAP;
     let i0 = w, i1 = -1, j0 = h, j1 = -1;
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
       if (MAP.cells[j * w + i] !== 255) { if (i < i0) i0 = i; if (i > i1) i1 = i; if (j < j0) j0 = j; if (j > j1) j1 = j; }
     }
-    if (i1 < 0) return { x0: origin[0], y0: origin[1], x1: origin[0] + w * r, y1: origin[1] + h * r };
-    const m = 0.8;
-    return { x0: origin[0] + i0 * r - m, y0: origin[1] + j0 * r - m, x1: origin[0] + (i1 + 1) * r + m, y1: origin[1] + (j1 + 1) * r + m };
+    const margin = i1 < 0 ? 0 : 0.8;
+    if (i1 < 0) [i0, i1, j0, j1] = [0, w - 1, 0, h - 1];
+    const corners = [[i0, j0], [i1 + 1, j0], [i0, j1 + 1], [i1 + 1, j1 + 1]]
+      .map(([i, j]) => mapToWorld(i * r, j * r));
+    const xs = corners.map(([x]) => x), ys = corners.map(([, y]) => y);
+    return { x0: Math.min(...xs) - margin, y0: Math.min(...ys) - margin,
+             x1: Math.max(...xs) + margin, y1: Math.max(...ys) + margin };
+  }
+
+  function mapToWorld(x, y) {
+    const [ox, oy, yaw = 0] = MAP.origin;
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    return [ox + c * x - s * y, oy + s * x + c * y];
+  }
+
+  function loadMap(grid) {
+    MAP = grid;
+    if (MAP) {
+      MAP.cells = Uint8Array.from(atob(MAP.data_b64), (c) => c.charCodeAt(0));
+      bounds = knownBounds();
+      buildMapImage();
+    } else {
+      mapImg = bounds = null;
+    }
+    resize();
   }
 
   function resize() {
@@ -85,6 +110,7 @@
     canvas.height = Math.round(rect.height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     view.w = rect.width; view.h = rect.height;
+    if (live) scheduleDraw();
     if (!bounds) return;
     const bw = bounds.x1 - bounds.x0, bh = bounds.y1 - bounds.y0;
     const s = Math.min(rect.width / bw, rect.height / bh);
@@ -136,16 +162,37 @@
     ctx.fillText("1 m", x + px / 2, y - 7);
   }
 
-  function draw() {
+  function scheduleDraw() {
+    if (drawPending) return;
+    drawPending = true;
     requestAnimationFrame(draw);
-    if (!MAP || !mapImg || !CFG) return;
+  }
+
+  function drawPath(path, color, dash = []) {
+    if (!path || path.length < 2) return;
+    ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.globalAlpha = 0.85;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    path.forEach(([x, y], k) => { const [sx, sy] = w2s(x, y); k ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+    ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  }
+
+  function draw() {
+    drawPending = false;
+    if (!live) requestAnimationFrame(draw);
     ctx.clearRect(0, 0, view.w, view.h);
     ctx.fillStyle = colors["map-unk"]; ctx.fillRect(0, 0, view.w, view.h);
+    if (!MAP || !mapImg || !CFG) return;
     ctx.imageSmoothingEnabled = false;
-    const [mx, my] = w2s(MAP.origin[0], MAP.origin[1] + MAP.height * MAP.resolution);
-    ctx.drawImage(mapImg, mx, my, MAP.width * MAP.resolution * view.scale, MAP.height * MAP.resolution * view.scale);
+    const [mx, my] = w2s(...mapToWorld(0, MAP.height * MAP.resolution));
+    ctx.save();
+    ctx.translate(mx, my);
+    ctx.rotate(-(MAP.origin[2] || 0));
+    ctx.drawImage(mapImg, 0, 0, MAP.width * MAP.resolution * view.scale, MAP.height * MAP.resolution * view.scale);
+    ctx.restore();
     drawGrid();
-    if (!S) return;
+    drawScale();
+    if (!S || (live && MAP.revision !== S.map_revision)) return;
 
     // temporary obstacles
     ctx.fillStyle = colors.box;
@@ -154,14 +201,76 @@
       ctx.fillRect(a, b, c - a, d - b);
     }
 
-    // path
-    if (S.path && S.path.length > 1) {
-      ctx.strokeStyle = colors.accent; ctx.lineWidth = 3; ctx.globalAlpha = 0.85;
-      ctx.setLineDash(S.active ? [] : [8, 6]);
-      ctx.beginPath();
-      S.path.forEach(([x, y], k) => { const [sx, sy] = w2s(x, y); k ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
-      ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+    // obstacles the local costmap remembers (/costmap_points; the ones without red lidar dots on them are the
+    // camera's memory), toggled in the legend
+    const memBox = $("memToggle");
+    if (live && S.memory && S.memory.length && (!memBox || memBox.checked)) {
+      ctx.fillStyle = colors.mem; ctx.globalAlpha = 0.5;
+      const d = Math.max(2, 0.05 * view.scale);
+      for (let k = 0; k + 1 < S.memory.length; k += 2) {
+        const [sx, sy] = w2s(S.memory[k], S.memory[k + 1]);
+        ctx.fillRect(sx - d / 2, sy - d / 2, d, d);
+      }
+      ctx.globalAlpha = 1;
     }
+
+    // obstacles the camera layer remembers (/api/camera_marks: the global costmap's camera_layer, e.g. table tops
+    // above the lidars), toggled in the legend
+    const camBox = $("camToggle");
+    if (live && cameraMarks.points.length && (!camBox || camBox.checked)) {
+      ctx.fillStyle = colors.cam; ctx.globalAlpha = 0.75;
+      const d = Math.max(2, (cameraMarks.cell || 0.05) * view.scale);
+      const P = cameraMarks.points;
+      for (let k = 0; k + 1 < P.length; k += 2) {
+        const [sx, sy] = w2s(P[k], P[k + 1]);
+        ctx.fillRect(sx - d / 2, sy - d / 2, d, d);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // live lidar points (map frame)
+    if (live && S.scan && S.scan.length) {
+      ctx.fillStyle = colors.bad; ctx.globalAlpha = 0.8;
+      const d = Math.max(1.5, Math.min(3, 0.03 * view.scale));
+      for (let k = 0; k + 1 < S.scan.length; k += 2) {
+        const [sx, sy] = w2s(S.scan[k], S.scan[k + 1]);
+        ctx.fillRect(sx - d / 2, sy - d / 2, d, d);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // saved places (A = where exploration started), from maps/places.yaml via /api/explore/status
+    if (live && (lastExplore?.places || lastAB?.B)) {
+      const places = { ...(lastExplore?.places || {}) };
+      if (lastAB?.B) places.B = lastAB.B;   // B from maps/places.yaml via /api/ab/status
+      for (const [name, pl] of Object.entries(places)) {
+        if (!Number.isFinite(pl?.x) || !Number.isFinite(pl?.y)) continue;
+        const [px, py] = w2s(pl.x, pl.y);
+        if (Number.isFinite(pl.yaw)) {
+          const [hx, hy] = w2s(pl.x + Math.cos(pl.yaw) * 0.6, pl.y + Math.sin(pl.yaw) * 0.6);
+          arrow(px, py, hx, hy, colors.box, 2);
+        }
+        ctx.fillStyle = colors.box;
+        ctx.beginPath(); ctx.arc(px, py, 11, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#fff"; ctx.font = "bold 13px system-ui, sans-serif";
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(name, px, py + 0.5);
+        ctx.textAlign = "start"; ctx.textBaseline = "alphabetic";
+      }
+    }
+
+    // current navigation goal
+    if (live && S.goal) {
+      const [gx, gy] = w2s(S.goal.x, S.goal.y);
+      ctx.strokeStyle = colors.spot; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(gx, gy, 8, 0, Math.PI * 2); ctx.stroke();
+      const [ex, ey] = w2s(S.goal.x + Math.cos(S.goal.yaw) * 0.6, S.goal.y + Math.sin(S.goal.yaw) * 0.6);
+      arrow(gx, gy, ex, ey, colors.spot, 2);
+    }
+
+    // path
+    if (live) drawPath(S.trail, colors.accent);
+    drawPath(S.path, live ? colors.spot : colors.accent, S.active ? [] : [8, 6]);
 
     // parking spot (suggested or active goal)
     const p = S.proposal;
@@ -197,6 +306,7 @@
 
     // cart
     const r = S.robot;
+    if (!r) return;
     poly(r, CFG.footprint);
     ctx.fillStyle = colors.accent; ctx.globalAlpha = 0.25; ctx.fill(); ctx.globalAlpha = 1;
     ctx.strokeStyle = colors.accent; ctx.lineWidth = 2; ctx.stroke();
@@ -219,13 +329,12 @@
       ctx.beginPath(); ctx.arc(drag.sx, drag.sy, 6, 0, Math.PI * 2); ctx.stroke();
       if (Math.hypot(drag.cx - drag.sx, drag.cy - drag.sy) > 14) arrow(drag.sx, drag.sy, drag.cx, drag.cy, colors.text, 2);
     }
-    drawScale();
   }
 
   // ---------- choosing a destination ----------
   function local(e) { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
   canvas.addEventListener("pointerdown", (e) => {
-    if (!S || S.active || pending || !bounds) return;
+    if (live || !S || S.active || pending || !bounds) return;
     const [x, y] = local(e);
     drag = { sx: x, sy: y, cx: x, cy: y };
     canvas.setPointerCapture(e.pointerId);
@@ -314,7 +423,7 @@
     el.innerHTML = h;
   }
 
-  $("taskCard").addEventListener("click", async (e) => {
+  $("taskCard")?.addEventListener("click", async (e) => {
     const act = e.target.closest("[data-act]")?.dataset.act;
     if (!act) return;
     try {
@@ -327,7 +436,7 @@
       }
     } catch (err) { toast(err.message); }
   });
-  $("stopBtn").addEventListener("click", () => post("/api/stop").catch((err) => toast(err.message)));
+  $("stopBtn")?.addEventListener("click", () => post("/api/stop").catch((err) => toast(err.message)));
   document.querySelectorAll("[data-sim]").forEach((b) => b.addEventListener("click", () =>
     post(`/api/sim/${b.dataset.sim}`).catch((err) => toast(err.message))));
 
@@ -358,32 +467,377 @@
     $("connText").textContent = on ? "Connected" : "Connection lost";
   }
 
+  function renderDeviceRows(id, rows, empty) {
+    const container = $(id);
+    const key = JSON.stringify([rows, empty]);
+    if (container.dataset.healthKey === key) return;
+    container.dataset.healthKey = key;
+    if (!rows?.length) {
+      container.textContent = empty;
+      return;
+    }
+    container.replaceChildren(...rows.map((row) => {
+      const item = document.createElement("div");
+      item.className = "device-row";
+      const identity = document.createElement("div");
+      const name = document.createElement("strong");
+      name.textContent = row.label;
+      identity.append(name);
+      if (row.topic) {
+        const topic = document.createElement("small");
+        topic.className = "device-topic";
+        topic.textContent = row.topic;
+        identity.append(topic);
+      }
+      const status = document.createElement("span");
+      status.className = "badge";
+      const tone = { ok: "ok", warn: "warn", error: "err" }[row.level];
+      if (tone) status.classList.add(tone);
+      status.textContent = row.status;
+      item.append(identity, status);
+      if (row.detail) {
+        const detail = document.createElement("small");
+        detail.className = "device-detail muted";
+        detail.textContent = row.detail;
+        item.append(detail);
+      }
+      return item;
+    }));
+  }
+
+  function updateMonitor(previous) {
+    const pose = S?.robot, velocity = S?.velocity, battery = S?.battery;
+    const devices = S?.device_health;
+    const reports = S?.reports;
+    const stop = reports?.stop;
+    $("stopReason").textContent = stop ? [stop.motion, stop.reason].filter(Boolean).join(" · ") : "Waiting for motion telemetry";
+    $("stopDetail").textContent = stop ? [stop.detail, stop.source].filter(Boolean).join(" · ") : "";
+    const alertRows = reports?.active.map((row) => ({
+      ...row, status: row.status || (row.level === "error" ? "Error" : "Warning"),
+    }));
+    renderDeviceRows("activeAlerts", alertRows, S ? "No active alerts" : "Connection lost");
+    if (!previous || !S || reports?.recent !== previous.reports?.recent) {
+      const eventRows = reports?.recent?.map((event) => ({
+        ...event,
+        topic: new Date(event.at * 1000).toLocaleTimeString(),
+        status: { error: "Error", warn: "Warning", info: "Info" }[event.level],
+      }));
+      renderDeviceRows("recentEvents", eventRows, S ? "No events in the past five minutes" : "Connection lost");
+    }
+    renderDeviceRows("buttonHealth", devices?.buttons, S ? "No button telemetry" : "Connection lost");
+    const sensorRows = devices?.sensors?.filter((row) =>
+      row.topic !== "/scan" && row.topic !== "/slam_toolbox/scan_visualization");
+    renderDeviceRows("sensorHealth", sensorRows, S ? "No sensor streams discovered" : "Connection lost");
+    $("healthError").textContent = devices?.error || "";
+    $("healthError").hidden = !devices?.error;
+    const format = (value, digits, unit) => Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : "—";
+    const mapAge = Number.isFinite(S?.map_age_s) ? ` · mapping: map age ${Math.round(S.map_age_s)} s` : "";
+    const scanInfo = (S?.scan?.length ? ` · ${S.scan.length / 2} lidar points` : "")
+      + (S?.memory?.length ? ` · ${S.memory.length / 2} remembered cells` : "");
+    $("mapHint").textContent = S ? `${S.map_status}${mapAge} · ${S.pose_status}${scanInfo}` : "Telemetry connection lost";
+    $("poseSource").textContent = S ? `${S.pose_status} · ${S.odom_status}` : "Telemetry connection lost";
+    $("kvPos").textContent = pose ? `${pose.x.toFixed(2)}, ${pose.y.toFixed(2)} m` : "—";
+    $("kvYaw").textContent = pose ? fmtDeg(pose.yaw) : "—";
+    $("kvSpeed").textContent = velocity
+      ? `${format(velocity.speed, 2, "m/s")} · ${format(deg(velocity.w), 0, "°/s")}` : "—";
+    $("navStatus").textContent = S?.nav_status?.label || "—";
+    if (battery) {
+      const state = battery.manual ? "Manual snapshot" : battery.stale ? "Stale sample" : "Live";
+      const sampleAge = battery.age_s === null ? "time unavailable" : `${Math.round(battery.age_s)} s ago`;
+      $("batterySource").textContent = `${state} · ${battery.source} · ${sampleAge}`;
+    } else {
+      $("batterySource").textContent = S ? "Waiting for battery telemetry" : "Telemetry connection lost";
+    }
+    $("batterySoc").textContent = format(battery?.soc_pct, 0, "%");
+    $("batteryVoltage").textContent = format(battery?.voltage_v, 2, "V");
+    $("batteryCurrent").textContent = format(battery?.current_a, 1, "A");
+    $("batteryPower").textContent = format(battery?.power_w, 1, "W");
+    $("batteryTemperature").textContent = format(battery?.temperature_c, 1, "°C");
+    $("batteryRemaining").textContent = format(battery?.remaining_ah, 1, "Ah");
+    $("batteryCells").textContent = Number.isFinite(battery?.min_cell_v) && Number.isFinite(battery?.max_cell_v)
+      ? `${battery.min_cell_v.toFixed(3)}–${battery.max_cell_v.toFixed(3)} V` : "—";
+    $("batteryHealth").textContent = [battery?.status, battery?.health].filter(Boolean).join(" · ") || "—";
+    const poseChanged = (before, after) => before?.x !== after?.x || before?.y !== after?.y || before?.yaw !== after?.yaw;
+    const layersChanged = ["scan", "path", "trail", "memory"].some((key) =>
+      previous?.[key] !== S?.[key] && (previous?.[key]?.length || S?.[key]?.length));
+    if (previous?.map_revision !== S?.map_revision || poseChanged(previous?.robot, pose)
+        || poseChanged(previous?.goal, S?.goal) || layersChanged) scheduleDraw();
+  }
+
+  async function getJson(path) {
+    const response = await fetch(path, { cache: "no-store" });
+    if (!response.ok) throw new Error(response.statusText);
+    return response.json();
+  }
+
   async function poll() {
+    if (polling || (live && document.hidden)) return;
+    polling = true;
+    const previous = S;
     try {
-      const r = await fetch("/api/state", { cache: "no-store" });
-      S = await r.json();
+      const full = !live || !previous || performance.now() >= nextFullPoll;
+      const state = await getJson(full ? "/api/state" : "/api/state?compact=1");
+      if (live && document.hidden) return;
+      if (!full && "scan_current" in state) {
+        S = {
+          ...previous, ...state,
+          reports: { ...previous.reports, ...state.reports },
+          scan: state.scan_current ? previous.scan : [],
+          path: state.path_current ? previous.path : [],
+          memory: state.memory_current ? previous.memory : [],
+        };
+      } else {
+        S = state;
+        nextFullPoll = performance.now() + 2500;
+      }
+      if (live && S.map_revision !== (MAP?.revision ?? null)) {
+        loadMap(S.map_revision === null ? null : await getJson("/api/map"));
+      }
       setConn(true);
-      renderTask(false);
-      updateLive();
+      if (live) {
+        updateMonitor(previous);
+      } else {
+        renderTask(false);
+        updateLive();
+      }
     } catch (e) {
       setConn(false);
+      if (live) {
+        S = null;
+        updateMonitor(previous);
+      }
     } finally {
-      setTimeout(poll, 150);
+      polling = false;
+      if (!live || !document.hidden) pollTimer = setTimeout(poll, live ? 600 : 150);
     }
   }
 
+  // ---------- exploration control (live mode) ----------
+  const EXPLORE_TONE = { idle: "", starting: "busy", exploring: "busy", stopped: "warn", error: "err" };
+  let exploreBusy = false;
+  function fmtDur(s) {
+    const m = Math.floor(s / 60), sec = Math.floor(s % 60);
+    return m ? `${m} min ${sec} s` : `${sec} s`;
+  }
+  function exploreMsg(text, tone) {
+    const el = $("exploreMsg");
+    el.hidden = !text; el.textContent = text || ""; el.className = "explore-msg " + (tone || "muted");
+  }
+  function renderExplore(E) {
+    if (live && JSON.stringify(lastExplore?.places) !== JSON.stringify(E.places)) scheduleDraw();
+    lastExplore = E;
+    const st = E.state || "idle";
+    $("exploreBadge").textContent = st.toUpperCase();
+    $("exploreBadge").className = "badge " + (EXPLORE_TONE[st] || "");
+    let text = { idle: "Idle", starting: "Starting…", exploring: "Exploring", stopped: "Stopped", error: "Error" }[st] || st;
+    if (E.reason && st !== "exploring") text += ": " + E.reason;
+    // explore.py stopped itself because the cart is stuck or every frontier left is blacklisted: say so loudly
+    const why = (st === "stopped" && E.reason) || "";
+    if (why.startsWith("stuck") || why.startsWith("all frontiers blacklisted")) {
+      $("exploreBadge").textContent = why.startsWith("stuck") ? "STUCK" : "BLACKLISTED";
+      $("exploreBadge").className = "badge err";
+    }
+    if (st === "exploring" && E.paused) {
+      $("exploreBadge").textContent = "PAUSED";
+      $("exploreBadge").className = "badge warn";
+      text = "Paused: " + (E.pause_reason || "someone close") + " · continues 3 s after the way is clear";
+    }
+    $("exploreText").textContent = text;
+    const rows = [];
+    if (st === "exploring" && Number.isFinite(E.elapsed_s)) rows.push(["Elapsed", fmtDur(E.elapsed_s) + (E.max_hours ? ` of ${Math.round(E.max_hours * 60)} min` : "")]);
+    if (E.goal && st === "exploring") rows.push(["Current goal", E.goal]);
+    if (E.last && st === "exploring") rows.push(["Last step", E.last]);
+    if (E.places?.A) rows.push(["Position A (start)", `${E.places.A.x.toFixed(2)}, ${E.places.A.y.toFixed(2)} m`]);
+    if (E.name) rows.push(["Map name", E.name]);
+    rows.push(["Cart driver", E.base_running ? "running" : "not running"]);
+    if (st === "exploring") rows.push(["Watchdog", E.guard_running ? "running" : "NOT running"]);
+    $("exploreKv").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    const running = st === "exploring" || st === "starting";
+    $("exploreStart").disabled = exploreBusy || running;
+    $("exploreReset").disabled = exploreBusy;
+  }
+  async function exploreCall(what) {
+    exploreBusy = true;
+    exploreMsg(what === "start" ? "Checking lidars, Nav2, map, E-stop…" : what === "reset" ? "Stopping and clearing the map…" : "Stopping…", "muted");
+    try {
+      const r = await fetch(`/api/explore/${what}`, { method: "POST" });
+      const j = await r.json().catch(() => ({ ok: false, message: r.statusText }));
+      exploreMsg(j.message, j.ok ? "ok" : "err");
+      if (j.status) renderExplore(j.status);
+    } catch (e) {
+      exploreMsg("No answer from the UI server: " + e.message, "err");
+    } finally {
+      exploreBusy = false;
+    }
+  }
+  async function pollExplore() {
+    try { if (!exploreBusy) renderExplore(await getJson("/api/explore/status")); }
+    catch (e) { $("exploreText").textContent = "No status (UI server?)"; }
+    finally { setTimeout(pollExplore, 2000); }
+  }
+  async function pollCheck() {
+    const st = lastExplore?.state || "idle";
+    try {
+      if (!exploreBusy && st !== "exploring" && st !== "starting") {
+        const c = await getJson("/api/explore/check");
+        const el = $("exploreReady");
+        el.hidden = false;
+        el.className = "explore-ready " + (c.ready ? "ok" : "warn");
+        el.innerHTML = c.ready ? "Ready to start." : "Not ready to start:<ul>" + c.problems.map((p) => `<li>${esc(p)}</li>`).join("") + "</ul>";
+      } else if (st === "exploring" || st === "starting") {
+        $("exploreReady").hidden = true;
+      }
+    } catch (e) { /* the status line shows connection problems */ }
+    finally { setTimeout(pollCheck, 15000); }
+  }
+  let lastExplore = null;
+  function initCartEnable() {
+    const b = $("cartEnable");
+    if (!b) return;
+    b.onclick = async () => {
+      const m = $("cartEnableMsg");
+      b.disabled = true; m.hidden = false; m.className = "explore-msg muted"; m.textContent = "Re-enabling…";
+      try {
+        const r = await fetch("/api/cart/enable", { method: "POST" });
+        const j = await r.json().catch(() => ({ ok: false, message: r.statusText }));
+        m.className = "explore-msg " + (j.ok ? "ok" : "err"); m.textContent = j.message;
+      } catch (e) {
+        m.className = "explore-msg err"; m.textContent = "No answer from the UI server: " + e.message;
+      } finally { b.disabled = false; }
+    };
+  }
+  function initExplore() {
+    initCartEnable();
+    if (!$("exploreCard")) return;
+    $("exploreStart").onclick = () => exploreCall("start");
+    $("exploreStop").onclick = $("exploreStopTop").onclick = () => { $("exploreConfirm").hidden = true; exploreCall("stop"); };
+    $("exploreReset").onclick = () => { $("exploreConfirm").hidden = false; };
+    $("exploreResetNo").onclick = () => { $("exploreConfirm").hidden = true; };
+    $("exploreResetYes").onclick = () => { $("exploreConfirm").hidden = true; exploreCall("reset"); };
+    pollExplore();
+    pollCheck();
+  }
+
+  // ---------- A to B (live mode): ros/goto_ab.py ----------
+  let lastAB = null, abBusy = false;
+  const AB_TONE = { idle: "", driving: "busy", arrived: "ok", failed: "err", refused: "warn", "not running": "warn" };
+  function abMsg(text, tone) {
+    const el = $("abMsg");
+    el.hidden = !text; el.textContent = text || ""; el.className = "explore-msg " + (tone || "muted");
+  }
+  function renderAB(B) {
+    const hadB = JSON.stringify(lastAB?.B), hadA = JSON.stringify(lastAB?.A);
+    lastAB = B;
+    const st = B.state || "idle";
+    $("abBadge").textContent = st === "driving" ? `TO ${B.target}` : st.toUpperCase();
+    $("abBadge").className = "badge " + (AB_TONE[st] || "");
+    $("abText").textContent = B.message || "";
+    const xy = (p) => `${p.x.toFixed(2)}, ${p.y.toFixed(2)} m`;
+    const rows = [];
+    rows.push(["A" + (B.A_source === "exploration start" ? " (exploration start)" : ""), B.A ? xy(B.A) : "not recorded yet"]);
+    rows.push(["B", B.B ? xy(B.B) : "not recorded yet"]);
+    if (B.can_go_b && B.B) rows.push(["Go to B", B.can_go_b]);
+    $("abKv").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    const driving = st === "driving", exploring = ["starting", "exploring", "paused"].includes(B.exploration);
+    $("abRecordB").disabled = abBusy || driving || exploring;
+    $("abGoB").disabled = abBusy || !!B.can_go_b;
+    $("abGoA").disabled = abBusy || !!B.can_go_a;
+    $("abCancel").disabled = abBusy || !driving;
+    $("abGoB").title = B.can_go_b || "Drive to B.";
+    $("abGoA").title = B.can_go_a || "Drive to A. Same as pressing either button on the cart.";
+    if (JSON.stringify(B.B) !== hadB || JSON.stringify(B.A) !== hadA) scheduleDraw();
+  }
+  async function abCall(cmd) {
+    abBusy = true;
+    abMsg({ record_b: "Recording B…", go_a: "Sending the cart to A…", go_b: "Sending the cart to B…", cancel: "Cancelling…" }[cmd], "muted");
+    try {
+      const r = await fetch(`/api/ab/${cmd}`, { method: "POST" });
+      const j = await r.json().catch(() => ({ ok: false, message: r.statusText }));
+      abMsg(j.message, j.ok ? "ok" : "err");
+      abBusy = false;
+      if (j.status) renderAB(j.status);
+    } catch (e) {
+      abMsg("No answer from the UI server: " + e.message, "err");
+    } finally {
+      abBusy = false;
+    }
+  }
+  async function pollAB() {
+    try { if (!abBusy) renderAB(await getJson("/api/ab/status")); }
+    catch (e) { $("abText").textContent = "No status (UI server?)"; }
+    finally { setTimeout(pollAB, 2000); }
+  }
+  function initAB() {
+    if (!$("abCard")) return;
+    $("abRecordB").onclick = () => abCall("record_b");
+    $("abGoB").onclick = () => abCall("go_b");
+    $("abGoA").onclick = () => abCall("go_a");
+    $("abCancel").onclick = () => abCall("cancel");
+    pollAB();
+  }
+
+  // camera-layer marks: polled on their own every 2 s (only while the overlay is on and the page is visible)
+  let cameraMarks = { points: [], cell: null }, cameraBusy = false;
+  async function pollCameraMarks() {
+    const box = $("camToggle");
+    if (!live || cameraBusy || document.hidden || (box && !box.checked)) return;
+    cameraBusy = true;
+    try {
+      const m = await getJson("/api/camera_marks");
+      const changed = m.points.length !== cameraMarks.points.length
+        || m.points.some((v, k) => v !== cameraMarks.points[k]);
+      cameraMarks = m;
+      const info = $("camCount");
+      if (info) info.textContent = m.points.length ? ` (${m.points.length / 2})` : "";
+      if (changed) scheduleDraw();
+    } catch (e) { /* the next poll tries again */ }
+    finally { cameraBusy = false; }
+  }
+
   async function init() {
+    initExplore();
+    initAB();
+    const camBox = $("camToggle");
+    if (camBox) {
+      camBox.checked = localStorage.getItem("cartCamOverlay") !== "off";
+      camBox.onchange = () => {
+        localStorage.setItem("cartCamOverlay", camBox.checked ? "on" : "off");
+        if (camBox.checked) pollCameraMarks(); else scheduleDraw();
+      };
+      setInterval(pollCameraMarks, 2000);
+    }
+    const memBox = $("memToggle");
+    if (memBox) {
+      memBox.checked = localStorage.getItem("cartMemOverlay") !== "off";
+      memBox.onchange = () => {
+        localStorage.setItem("cartMemOverlay", memBox.checked ? "on" : "off");
+        if (live) scheduleDraw();
+      };
+    }
     readColors();
-    renderTask(true);
-    [MAP, CFG] = await Promise.all([fetch("/api/map").then((r) => r.json()), fetch("/api/config").then((r) => r.json())]);
-    MAP.cells = Uint8Array.from(atob(MAP.data_b64), (c) => c.charCodeAt(0));
-    bounds = knownBounds();
-    buildMapImage();
     new ResizeObserver(resize).observe(canvas);
-    resize();
-    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readColors(); buildMapImage(); });
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+      readColors();
+      if (MAP) buildMapImage();
+      if (live) scheduleDraw();
+    });
+    if (live) {
+      canvas.classList.add("locked");
+      CFG = await getJson("/api/config");
+      resize();
+      document.addEventListener("visibilitychange", () => {
+        clearTimeout(pollTimer);
+        nextFullPoll = 0;
+        if (!document.hidden) poll();
+      });
+    } else {
+      renderTask(true);
+      const [grid, config] = await Promise.all([getJson("/api/map"), getJson("/api/config")]);
+      CFG = config;
+      loadMap(grid);
+      requestAnimationFrame(draw);
+    }
     poll();
-    requestAnimationFrame(draw);
   }
   init().catch((e) => { setConn(false); toast("Could not load the map: " + e.message); });
 })();

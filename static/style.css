@@ -16,6 +16,8 @@
   --box: #ea6a0c;
   --spot: #16a34a;
   --moved: #d97706;
+  --mem: #ca8a04;
+  --cam: #c026d3;
   --bad: #dc2626;
   color-scheme: light;
 }
@@ -39,6 +41,8 @@
     --box: #fb923c;
     --spot: #4ade80;
     --moved: #fbbf24;
+    --mem: #facc15;
+    --cam: #e879f9;
     --bad: #f87171;
     color-scheme: dark;
   }
@@ -47,7 +51,7 @@
   --bg: #0e1116; --panel: #161b22; --text: #e5e9ef; --muted: #97a2b1; --border: #2a323d;
   --accent: #5b9bff; --accent-text: #0b1220; --ok: #4ade80; --warn: #fbbf24; --err: #f87171;
   --map-free: #1c232c; --map-occ: #c4ccd8; --map-unk: #10151b; --grid: rgba(200, 215, 235, 0.06);
-  --box: #fb923c; --spot: #4ade80; --moved: #fbbf24; --bad: #f87171; color-scheme: dark;
+  --box: #fb923c; --spot: #4ade80; --moved: #fbbf24; --mem: #facc15; --cam: #e879f9; --bad: #f87171; color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -82,9 +86,11 @@ body {
 }
 .stop:active { transform: translateY(1px); }
 
+body[data-mode="live"] { --panel-width: 400px; }
+
 .layout {
   flex: 1; min-height: 0;
-  display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; padding: 16px;
+  display: grid; grid-template-columns: minmax(0, 1fr) var(--panel-width, 360px); gap: 16px; padding: 16px;
 }
 .map-wrap {
   position: relative; min-height: 320px; overflow: hidden;
@@ -110,6 +116,10 @@ body {
 .sw-moved { border: 2px dashed var(--moved); }
 .sw-turn { border: 1px dashed var(--muted); border-radius: 50%; width: 10px; height: 10px; }
 .sw-box { background: var(--box); }
+.sw-mem { background: var(--mem); opacity: 0.6; }
+.sw-cam { background: var(--cam); opacity: 0.8; }
+.legend label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.legend label input { margin: 0; }
 
 .panel { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; }
 .card {
@@ -125,6 +135,22 @@ body {
 }
 .badge.ok { color: var(--ok); } .badge.warn { color: var(--warn); } .badge.err { color: var(--err); } .badge.busy { color: var(--accent); }
 
+.device-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px;
+  align-items: start; padding: 6px 0; overflow-wrap: anywhere;
+}
+.device-row + .device-row { border-top: 1px solid var(--border); }
+.device-row .badge { margin: 0; color: var(--muted); }
+.device-row .badge.ok { color: var(--ok); }
+.device-row .badge.warn { color: var(--warn); }
+.device-row .badge.err { color: var(--err); }
+.device-topic { display: block; color: var(--muted); font-size: 12px; }
+.device-detail { grid-column: 1 / -1; }
+.report-reason { margin: 0; font-weight: 650; }
+.report-list { max-height: 210px; overflow-y: auto; }
+.recent-events { margin-top: 10px; font-size: 13px; }
+.recent-events summary { cursor: pointer; color: var(--muted); }
+
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 8px 0 0; font-size: 14px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
@@ -136,6 +162,18 @@ body {
 }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .btn.ghost { background: transparent; }
+.btn.danger { background: var(--err); border-color: var(--err); color: #fff; }
+.explore-status { margin: 0; font-size: 15px; }
+.explore-status .badge { margin: 0 6px 0 0; vertical-align: 1px; }
+.explore-msg { margin: 10px 0 0; }
+.explore-msg.err { color: var(--err); }
+.explore-msg.ok { color: var(--ok); }
+.confirm { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--warn); border-radius: 10px; font-size: 14px; }
+.confirm p { margin: 0; }
+.explore-ready { margin-top: 10px; font-size: 13px; }
+.explore-ready.ok { color: var(--ok); }
+.explore-ready.warn { color: var(--warn); }
+.explore-ready ul { margin: 4px 0 0; padding-left: 18px; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 
 .progress { height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; margin: 10px 0 4px; }
@@ -167,3 +205,4 @@ body {
   .panel { overflow: visible; }
   .legend { display: none; }
 }
+.small { font-size: 13px; margin: 10px 0 0; }
